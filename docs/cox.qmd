@@ -7,285 +7,379 @@ title: "Distributed Stratified Cox Regression"
 import os
 
 os.environ.setdefault("OMP_NUM_THREADS", "2")
+
+# The encrypted fit takes over a thousand rounds across twenty sites.
+# Its result is read from the recorded run, written by
+# docs/_recorded/record_cox.py from the same code.
+import json
+from pathlib import Path
+
+rec = json.loads(Path("_recorded/cox_fits.json").read_text())["ckks"]
 ```
 
 ## The statistical problem
 
-The Cox proportional hazards model is widely used in medical
-statistics. Given covariates $x_i$ for subject $i$, an event time
-$t_i$, and an event indicator $\delta_i$, the hazard is modeled as
+The Cox proportional hazards model relates the hazard of a patient
+with covariates $x_i$ to an unspecified baseline hazard $h_0(t)$,
 
 $$
-h(t \mid x_i) \;=\; h_0(t) \, \exp(\beta^\top x_i)
+h(t \mid x_i) \;=\; h_0(t) \, \exp(\beta^\top x_i),
 $$
 
-where $h_0(t)$ is an unspecified baseline hazard and $\beta$ is the
-vector of regression coefficients we want to estimate. The **partial
-log-likelihood** depends only on $\beta$:
+and $\beta$ is estimated from the partial log-likelihood
 
 $$
 \ell(\beta) \;=\; \sum_{i: \delta_i = 1}
-  \left[\, \beta^\top x_i \;-\; \log\!\!\sum_{j \in R_i} \exp(\beta^\top x_j) \,\right]
+  \left[\, \beta^\top x_i \;-\; \log\!\!\sum_{j \in R_i} \exp(\beta^\top x_j) \,\right],
 $$
 
-where $R_i$ is the risk set at time $t_i$.
+where $\delta_i$ is the event indicator and $R_i$ is the set of
+patients at risk at the event time $t_i$.
 
-For **stratified** Cox regression — when baseline hazards differ
-across strata (e.g. across study sites) but the coefficients $\beta$
-are shared — the partial log-likelihood becomes a sum over strata:
+In a *stratified* Cox model each site $s$ has its own baseline hazard
+and all sites share $\beta$. A risk set then holds patients of one
+site only, and the partial log-likelihood is a sum over sites,
 
 $$
-\ell(\beta) \;=\; \sum_{s=1}^{S} \ell_s(\beta).
+\ell(\beta) \;=\; \sum_{s=1}^{S} \ell_s(\beta),
 $$
 
-Because the log-likelihood is a sum over strata, each site can
-compute its own term. The master/worker setup used by `distcomp`,
-`DataSHIELD`, and `WebDISCO` relies on this: a master sends the
-current $\beta$ to the sites, each site computes $\ell_s(\beta)$ on
-its own data, and the master adds the results. We use the same setup,
-but the sites encrypt their terms under CKKS, so the master sees only
-the sum and not the individual terms.
+in which $\ell_s$ depends on the records of site $s$ alone. The same
+holds for the deviance $D(\beta) = \sum_s D_s(\beta)$, where
+$D_s(\beta) = 2\,(\ell_s^{\text{sat}} - \ell_s(\beta))$ and
+$\ell_s^{\text{sat}}$ does not depend on $\beta$, and for its gradient.
 
-## DLBCL lymphoma cohort
+With many covariates the fit is penalized. The elastic net
+[@ZouHastie2005], as @FriedmanHastieTibshirani2010 and
+@SimonFriedmanHastieTibshirani2011 define it for the Cox model,
+minimizes
+
+$$
+\frac{1}{2n}\, D(\beta) \;+\; \lambda \sum_{j=1}^{p}
+  \left[\, \alpha\, \lvert \gamma_j \rvert
+        + \tfrac{1}{2}(1-\alpha)\, \gamma_j^2 \,\right],
+\qquad \gamma_j = \sigma_j \beta_j ,
+$$
+
+where $n$ is the number of patients and $\sigma_j$ is the standard
+deviation of covariate $j$ over all patients (with divisor $n$). The
+penalty is a function of $\beta$ and of the $\sigma_j$ only. So a
+party that knows $n$, the $\sigma_j$, and, at any $\beta$ it
+chooses, the sums $D(\beta)$ and $\nabla D(\beta)$ over the sites can
+carry out the fit. On this page the sites send their terms of those
+sums encrypted under CKKS, and the party running the fit, the master,
+decrypts the sums only.
+
+## The data
 
 ```{python}
 #| echo: false
-from homomorphepy import load_dlbcl, site_order
+from homomorphepy import load_otta, load_otta_gex, site_order
 
-df = load_dlbcl()
-_sg = site_order()
-coh = dict(
-    n      = len(df),
-    deaths = int(df["status"].sum()),
-    mfu    = f"{df['time'].median():.1f}",
-    sgn    = {s: int((df["Subgroup"] == s).sum()) for s in _sg},
-    sgd    = {s: int(df.loc[df["Subgroup"] == s, "status"].sum()) for s in _sg})
+_df = load_otta()
+_gex, _, _ = load_otta_gex()
+_sz = _df.groupby("site", observed=True).size()
+coh = dict(n=len(_df), deaths=int(_df["status"].sum()),
+           cap=int(_df["time"].max()), p=_gex.shape[1],
+           sites=len(site_order()), smallest=int(_sz.min()),
+           largest=int(_sz.max()))
 ```
 
-We use the diffuse large-B-cell lymphoma (DLBCL) cohort of
-@Rosenwald2002, the same dataset that @BayleFanLou2025 use to
-motivate distributed Cox estimation. The table `load_dlbcl()` returns
-excludes the five patients with zero follow-up time (following
-@BayleFanLou2025), leaving `{python} coh["n"]` patients with
-`{python} coh["deaths"]` deaths over a median follow-up of
-`{python} coh["mfu"]` years. The published outcome predictor combines
-four gene-expression signatures (germinal-center B cell, lymph node,
-proliferation, and MHC class II) and the single gene BMP6. We model
-the hazard as a function of those five variables, stratified by
-molecular subgroup (GCB, ABC, Type III), and we treat each subgroup as
-a site. The three sites differ in size (GCB
-$n=`{python} coh["sgn"]["GCB"]`$, ABC $n=`{python} coh["sgn"]["ABC"]`$,
-Type III $n=`{python} coh["sgn"]["Type III"]`$, with
-`{python} coh["sgd"]["GCB"]`, `{python} coh["sgd"]["ABC"]`, and
-`{python} coh["sgd"]["Type III"]` deaths respectively); the protocol
-does not require equal sizes.
+`load_otta()` and `load_otta_gex()` return the public deposit of the
+study of @Millstein2020 (GEO series GSE132342):
+`{python} f"{coh['n']:,}"` women with high-grade serous ovarian
+cancer, with overall survival in days
+(`{python} f"{coh['deaths']:,}"` deaths; follow-up is censored at
+`{python} f"{coh['cap']:,}"` days) and the expression of
+`{python} coh["p"]` genes measured in the tumor on the NanoString
+platform, on the $\log_2$ scale. The samples come from
+`{python} coh["sites"]` contributing studies, and each study is a site
+here. A study may itself span several hospitals. The sites have from
+`{python} coh["smallest"]` to `{python} coh["largest"]` patients.
+
+The clinical table is part of the package. The expression matrix is
+too large for it; on first use `load_otta_gex()` downloads the deposit
+from NCBI GEO, reads the matrix from it, and keeps a copy.
+
+Each site holds its expression matrix and a `CoxDeviance` object from
+the `coxdev` package, built from its own survival times.
 
 ```{python}
 import numpy as np
-from homomorphepy import load_dlbcl, site_order
-
-df = load_dlbcl()
-COVARIATES = ["GCB_sig", "LN_sig", "Prolif_sig", "BMP6", "MHC2_sig"]
-
-def site_frame(name):
-    m = (df["Subgroup"] == name).to_numpy()
-    return {
-        "time":   df["time"].to_numpy(dtype=float)[m],
-        "status": df["status"].to_numpy(dtype=int)[m],
-        "X":      np.column_stack([df[c].to_numpy(dtype=float)[m]
-                                   for c in COVARIATES]),
-    }
-
-cox_data = {name: site_frame(name) for name in site_order()}
-df.groupby("Subgroup", observed=True).agg(n=("time", "size"),
-                                          events=("status", "sum"))
-```
-
-## The aggregated fit
-
-If all data were in one place, we would fit the stratified Cox model
-directly:
-
-```{python}
-from statsmodels.duration.hazard_regression import PHReg
-
-agg_model = PHReg(df["time"], df[COVARIATES], status=df["status"],
-                  strata=df["Subgroup"].cat.codes, ties="efron")
-agg_fit = agg_model.fit()
-print(agg_fit.summary())
-agg_loglik = (agg_model.loglike(np.zeros(len(COVARIATES))),
-              agg_model.loglike(agg_fit.params))
-agg_loglik
-```
-
-The first log-likelihood is at $\beta = 0$ (the null model); the
-second is at the MLE. The goal is to reproduce these estimates without
-the three sites pooling their data.
-
-## The protocol
-
-We use the same master/worker topology as the MLE page: master
-broadcasts $\beta$, each worker computes its local Cox partial
-log-likelihood at $\beta$, encrypts it under the master's public key,
-and returns the encrypted value. The master sums the encrypted
-contributions homomorphically and decrypts the total. Mathematically
-nothing changes from the MLE case; only the local computation differs.
-
-The local computation uses `PHReg.loglike()`, which returns the partial
-log-likelihood at the supplied $\beta$ without fitting. `PHReg`
-defaults to Breslow's treatment of ties; we pass `ties="efron"`.
-
-```{python}
-def local_cox_nll(data, beta):
-    b = np.asarray(beta, dtype=float).ravel()
-    model = PHReg(data["time"], data["X"],
-                  status=data["status"], ties="efron")
-    return float(-model.loglike(b))
-```
-
-## Wiring up the protocol
-
-The summed negative log-likelihood on this cohort is
-`{python} f"{-agg_loglik[0]:.0f}"` at $\beta = 0$ and
-`{python} f"{-agg_loglik[1]:.0f}"` at the MLE. CKKS represents values
-of this size at the default scaling parameters. We raise
-`scaling_mod_size` from 50 to 59 for extra precision and set
-`first_mod_size = 60`, the library default, explicitly.
-
-```{python}
-from homomorphepy import fhe_context, make_worker, make_ckks_master
-
-cc = fhe_context("CKKS", multiplicative_depth=1, scaling_mod_size=59,
-                 first_mod_size=60, batch_size=8)
-keys = cc.KeyGen()
-
-workers = [make_worker(name, data, local_cox_nll)
-           for name, data in cox_data.items()]
-master = make_ckks_master("Master", cc, keys)
-master.set_workers(workers)
-```
-
-## Iterative MLE through the encrypted protocol
-
-We hand `scipy.optimize.minimize()` a function that looks like a
-standard multivariate negative log-likelihood. Each call drives one
-master/worker round and returns a single decrypted scalar.
-
-```{python}
-from scipy.optimize import minimize
-
-def encrypted_nll(beta):
-    value = master.aggregate(np.asarray(beta, dtype=float))
-    return 1e12 if (value is None or np.isnan(value)) else float(value)
-
-fit = minimize(encrypted_nll, x0=np.zeros(len(COVARIATES)),
-               method="L-BFGS-B", options={"ftol": 1e-9})
-beta_hat = np.asarray(fit.x)
-```
-
-Standard errors come from the Hessian of the same encrypted objective
-at the fit, by central differences. Each of those evaluations is
-another protocol round.
-
-```{python}
 import pandas as pd
-from homomorphepy.examples.cox import fd_hessian
+from coxdev import CoxDeviance
+from homomorphepy import load_otta, load_otta_gex, site_order
 
-se = np.sqrt(np.diag(np.linalg.inv(fd_hessian(encrypted_nll, beta_hat))))
-pd.DataFrame({"estimate": beta_hat, "std. error": se}, index=COVARIATES)
+df = load_otta()
+gex, patients, genes = load_otta_gex()
+n, p = gex.shape
+
+def site_rows(name):
+    m = (df["site"] == name).to_numpy()
+    return {"x": gex[m],
+            "cox": CoxDeviance(event=df["time"].to_numpy(dtype=float)[m],
+                               status=df["status"].to_numpy(dtype=int)[m],
+                               tie_breaking="breslow")}
+
+site_data = {name: site_rows(name) for name in site_order()}
+df.groupby("site", observed=True).agg(patients=("time", "size"),
+                                      deaths=("status", "sum"))
 ```
 
 ```{python}
-float(-fit.fun)
+alpha = 0.5
 ```
 
-## Comparison with the cleartext fit
+The model is the Cox model with one baseline hazard per site, all
+`{python} p` genes as covariates, the elastic net penalty with
+$\alpha$ = `{python} alpha`, and Breslow's treatment of tied death
+times. The models of @Millstein2020 also include age and stage and
+allow for delayed entry of patients into the risk sets; the deposit
+has no entry times, and the fits here use the genes only.
 
-To check the encrypted fit, we run the identical objective a second
-time with the encrypted aggregation replaced by an ordinary sum of the
-three sites' cleartext values: same likelihood, same optimizer, same
-starting values and tolerance, no encryption.
+## The penalty weight and the reference fit
 
-```{python}
-def cleartext_nll(beta):
-    return sum(local_cox_nll(d, beta) for d in cox_data.values())
+If all records were in one place, $\lambda$ would be chosen by
+cross-validation on them. The [cross-validation page](cox-cv.qmd)
+carries out that cross-validation across the sites; here $\lambda$ is
+taken as given.
 
-fit_plain = minimize(cleartext_nll, x0=np.zeros(len(COVARIATES)),
-                     method="L-BFGS-B", options={"ftol": 1e-9})
-beta_plain = np.asarray(fit_plain.x)
-```
-
-```{python}
-#| echo: false
-enc_diff = np.abs(beta_hat - beta_plain)
-pd.DataFrame({
-    "minimize(), encrypted": beta_hat,
-    "minimize(), cleartext": beta_plain,
-    "absolute difference": [f"{d:.2e}" for d in enc_diff],
-}, index=pd.Index(COVARIATES, name="coefficient")).round(7)
-```
-
-The encrypted fit agrees with the cleartext fit to within
-`{python} f"{enc_diff.max():.2e}"` in every coefficient.
-
-```{python}
-assert enc_diff.max() < 1e-4
-```
-
-## What just happened
-
-`scipy.optimize.minimize()` ran its usual L-BFGS-B iterations. Each
-time it asked for the negative log-likelihood at a point in
-$\mathbb{R}^5$, the function ran one CKKS master/worker round across
-the three sites and returned one decrypted number. `minimize()` was
-not modified, and its result matches the cleartext fit of the same
-objective.
-
-## The same run, in one call
+The fits on this page are compared with a reference fit that ships
+with the package: the same model at the same $\lambda$, fitted on all
+records by the coordinate descent algorithm of
+@SimonFriedmanHastieTibshirani2011, run to a tight convergence
+tolerance.
 
 ```{python}
 from homomorphepy.examples import cox
 
-result = cox.run(backend="ckks")
-result.loglik_encrypted, result.loglik_centralized, result.max_abs_difference
+lam = cox.penalty_weight()
+beta_reference = np.asarray(cox.reference()["beta_reference"])
 ```
 
-## What this demonstrates
+Here $\lambda$ = `{python} f"{lam:.4g}"`, and the reference fit
+selects `{python} int((beta_reference != 0).sum())` of the
+`{python} p` genes.
 
-1. **Python optimizers work unchanged.** Any routine that takes the
-   objective as a function, such as `scipy.optimize.minimize()`, can
-   be given one that computes its value through the encrypted
-   protocol.
-2. **Stratified Cox regression decomposes additively** across strata,
-   so the master/worker scheme used for Poisson MLE ([MLE
-   page](mle.qmd)) works unchanged for survival analysis. Only the
-   local computation changes (`PHReg` instead of the Poisson
-   log-likelihood).
-3. **CKKS encrypts real numbers directly.** An additive scheme such as
-   Paillier would need each value split into integer and fractional
-   parts, with the fractional part approximated as a fraction with a
-   fixed denominator. CKKS needs no such encoding.
-4. **The master/worker classes are reusable.** The same exported
-   `Site` / `Master` classes and `aggregate()` runner drive both this
-   Cox page and the Poisson MLE page — only the per-worker local
-   function differs.
+## The protocol
 
-## Caveats and extensions
+The master generates a CKKS key pair and gives the public key to
+every site.
 
-- **Performance**: each function evaluation requires three CKKS
-  encryptions, three encrypted additions, and one decryption. CKKS
-  encrypt/decrypt dominates the wall-clock cost.
-- **Information leakage**: the master sees the value of the joint
-  log-likelihood at each $\beta$. That is less than the individual
-  contributions, and it is what `minimize()` needs. Hiding it as well
-  would require running Newton-Raphson on encrypted values, which CKKS
-  allows but which is considerably more complex.
-- **Threshold key generation**: in a real deployment the secret key
-  would be split across the sites (n-of-n threshold), so that no single
-  party, the master included, can decrypt intermediate values on its
-  own. The [Cox threshold page](cox-threshold.qmd) adds this.
-- **Beyond Cox**: the same protocol applies to any model whose
-  log-likelihood is a sum over data partitions, such as generalized
-  linear models, mixed-effects models with site-specific random
-  effects, and frailty survival models. Only the local likelihood
-  evaluation changes.
+Once, before the fit:
+
+1. The master asks each site for its number of patients and, for
+   each gene, the sum and the sum of squares of the expression
+   values.
+2. Each site encrypts these $2p + 1$ numbers under the public key
+   and returns them.
+3. The master adds the encrypted replies and decrypts the sum, which
+   gives $n$ and the $\sigma_j$.
+
+At each round of the fit:
+
+1. The master sends the current $\beta$ to the sites.
+2. Each site computes $D_s(\beta)$ and $\nabla D_s(\beta)$ on its own
+   records, encrypts these $p + 1$ numbers under the public key, and
+   returns them.
+3. The master adds the encrypted replies, decrypts the sum, and takes
+   one step of its optimizer in the clear.
+
+The master sees $n$, each gene's sum and sum of squares over all
+patients, and at every round the deviance and its gradient summed
+over the sites. It receives each site's reply encrypted and decrypts
+only the sum. It does hold the secret key, so the sites must trust it
+not to decrypt a single reply. The [Cox threshold
+page](cox-threshold.qmd) removes that trust: there the sites hold
+shares of the key and the master holds none.
+
+## What a site computes
+
+A site answers two kinds of query. Calling a `CoxDeviance` object at
+a linear predictor returns the deviance and its gradient with respect
+to the linear predictor.
+
+```{python}
+def local_summary(data, query):
+    x = data["x"]
+    if query["kind"] == "moments":
+        return np.concatenate(([x.shape[0]], x.sum(axis=0), (x**2).sum(axis=0)))
+    if query["kind"] == "deviance":
+        at = data["cox"](x @ query["beta"])
+        return np.concatenate(([at.deviance], x.T @ at.gradient))
+```
+
+## What the master computes
+
+The master minimizes the penalized objective by proximal gradient
+steps with acceleration [@BeckTeboulle2009]. It works with
+$\gamma$, and writes $f(\gamma) = D(\beta)/(2n)$ with
+$\beta_j = \gamma_j/\sigma_j$. A step of size $t$ from a point $v$
+moves along the gradient and then applies the penalty,
+
+$$
+\gamma^{+}_j \;=\;
+  \frac{\operatorname{sign}(u_j)\,\max(\lvert u_j\rvert - t\lambda\alpha,\, 0)}
+       {1 + t\lambda(1-\alpha)},
+\qquad u = v - t\,\nabla f(v).
+$$
+
+The step size is halved until
+$f(\gamma^{+}) \le f(v) + \nabla f(v)^\top(\gamma^{+} - v) +
+\lVert \gamma^{+} - v \rVert^2 / (2t)$. The acceleration is restarted
+by the gradient test of @ODonoghueCandes2015. The fit stops when
+$\max_j \lvert \gamma_j - \gamma^{+}_j \rvert$, for a step of size 1
+from $\gamma$, falls below `tol`.
+
+The function below takes `total`, a function that returns the sum of
+the sites' replies to a query. Each call of `evaluate()` is one round
+of the fit. `start` is an earlier fit to continue from, at another
+$\lambda$ for instance; the [cross-validation page](cox-cv.qmd) uses
+it.
+
+```{python}
+from types import SimpleNamespace
+
+def soft(u, t, lam, alpha):
+    return (np.sign(u) * np.maximum(np.abs(u) - t * lam * alpha, 0)
+            / (1 + t * lam * (1 - alpha)))
+
+def enet_fit(total, lam, alpha, start=None, tol=1e-9, max_rounds=20000):
+    m = np.asarray(total({"kind": "moments"})) if start is None else start.moments
+    p = (len(m) - 1) // 2
+    n = m[0]
+    sigma = np.sqrt(m[p + 1:] / n - (m[1:p + 1] / n) ** 2)
+
+    rounds = 0
+    def evaluate(gamma):
+        nonlocal rounds
+        rounds += 1
+        tot = np.asarray(total({"kind": "deviance", "beta": gamma / sigma}))
+        return tot[0] / (2 * n), tot[1:] / (2 * n * sigma)
+
+    x = np.zeros(p) if start is None else start.gamma      # the current gamma
+    t = 1.0 if start is None else start.step               # the step size
+    v = x; f_v, g_v = evaluate(v)         # the point the next step starts from
+    theta = 1.0; residual = np.inf
+    while rounds < max_rounds:
+        while True:                       # one step, halving t as needed
+            x_new = soft(v - t * g_v, t, lam, alpha)
+            f_new, g_new = evaluate(x_new)
+            d = x_new - v
+            if f_new <= f_v + g_v @ d + d @ d / (2 * t) + 1e-14 * abs(f_v):
+                break                                    # allow for rounding
+            t /= 2
+        residual = np.max(np.abs(x_new - soft(x_new - g_new, 1, lam, alpha)))
+        if residual < tol:
+            x = x_new
+            break
+        if (v - x_new) @ (x_new - x) > 0:                # restart
+            theta = 1.0
+            x = x_new; v = x_new; f_v, g_v = f_new, g_new
+        else:                                            # accelerate
+            theta_new = (1 + np.sqrt(1 + 4 * theta**2)) / 2
+            v = x_new + ((theta - 1) / theta_new) * (x_new - x)
+            x = x_new; theta = theta_new
+            f_v, g_v = evaluate(v)
+    return SimpleNamespace(beta=x / sigma, rounds=rounds, residual=residual,
+                           gamma=x, step=t, moments=m)
+```
+
+## The fit in the clear
+
+Two fits without encryption come first. In the first, `total`
+applies the site function to all records at once, with the sites as
+strata. In the second it applies the site function to each site's
+records and adds the replies.
+
+```{python}
+all_records = {"x": gex,
+               "cox": CoxDeviance(event=df["time"].to_numpy(dtype=float),
+                                  status=df["status"].to_numpy(dtype=int),
+                                  strata=df["site"].cat.codes.to_numpy(),
+                                  tie_breaking="breslow")}
+
+def pooled_total(query):
+    return local_summary(all_records, query)
+
+fit_pooled = enet_fit(pooled_total, lam, alpha)
+
+def plain_total(query):
+    return sum(local_summary(d, query) for d in site_data.values())
+
+fit_plain = enet_fit(plain_total, lam, alpha)
+```
+
+## The encrypted fit
+
+A site's reply to the first query has $2p + 1$ = `{python} 2 * p + 1`
+numbers, and `batch_size`, the number of values one encrypted value
+holds, is set to the next power of two. `scaling_mod_size` is raised
+from 50 to 59 for extra precision, and `first_mod_size = 60`, the
+library default, is set explicitly.
+
+```{python}
+#| eval: false
+from homomorphepy import fhe_context, make_worker, make_ckks_master
+
+cc = fhe_context("CKKS", multiplicative_depth=1, scaling_mod_size=59,
+                 first_mod_size=60, batch_size=2048)
+keys = cc.KeyGen()
+
+workers = [make_worker(name, data, local_summary)
+           for name, data in site_data.items()]
+master = make_ckks_master("Master", cc, keys)
+master.set_workers(workers)
+```
+
+`master.aggregate()` runs one round: it passes the query to every
+site, adds the encrypted replies, and decrypts the first `length`
+numbers of the sum. The loop is the one used in the clear.
+
+```{python}
+#| eval: false
+def encrypted_total(query):
+    return master.aggregate(
+        query, length=2 * p + 1 if query["kind"] == "moments" else p + 1)
+
+fit_enc = enet_fit(encrypted_total, lam, alpha)
+```
+
+These two chunks are not run when this page is built. They are the
+code of `cox.run(backend="ckks")` in `homomorphepy.examples`, and the
+result below is the one recorded from that call by
+`docs/_recorded/record_cox.py`.
+
+```{python}
+fit_enc = SimpleNamespace(beta=np.asarray(rec["beta"]), rounds=rec["rounds"])
+enc_seconds = rec["seconds"]
+```
+
+## Comparison
+
+```{python}
+#| echo: false
+fits = {"on all records at once": fit_pooled,
+        "by adding the sites' replies": fit_plain,
+        "under encryption": fit_enc}
+# The sentence after the table states these two facts.
+assert len({f.rounds for f in fits.values()}) == 1
+assert all(np.array_equal(f.beta != 0, beta_reference != 0)
+           for f in fits.values())
+pd.DataFrame({
+    "Rounds": [f.rounds for f in fits.values()],
+    "Genes selected": [int((f.beta != 0).sum()) for f in fits.values()],
+    "Same genes as the reference": [
+        "yes" if np.array_equal(f.beta != 0, beta_reference != 0) else "no"
+        for f in fits.values()],
+    "Largest difference from the fit on all records": [
+        f"{np.max(np.abs(f.beta - fit_pooled.beta)):.1e}" for f in fits.values()],
+    "Largest difference from the reference fit": [
+        f"{np.max(np.abs(f.beta - beta_reference)):.1e}" for f in fits.values()],
+}, index=pd.Index(list(fits), name="Sums formed"))
+```
+
+The three fits take the same number of rounds and select the genes
+that the reference fit selects. The encrypted fit took
+`{python} round(enc_seconds)` seconds, or
+`{python} f"{enc_seconds / fit_enc.rounds:.2g}"` seconds per round.

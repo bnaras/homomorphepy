@@ -19,16 +19,20 @@ Accounting is zCDP (Bun & Steinke 2016): a Gaussian release is
 ``rho = (Delta/sigma)^2 / 2``-zCDP, T queries compose to ``T*rho``,
 and ``epsilon = rho + 2*sqrt(rho*log(1/delta))``. Sensitivity
 ``Delta = 1`` is a placeholder throughout: deriving a defensible
-sensitivity bound for a Cox partial likelihood is a separate problem
-and is not attempted here.
+sensitivity bound for a Cox deviance and its gradient is a separate
+problem and is not attempted here.
 
 The sweep
 ---------
 
-BFGS and Nelder-Mead fits at each sigma, against the centralized
-estimate, are recorded by ``docs/_recorded/record_dp_sweep.py`` and
-tabulated in ``docs/dp.qmd``. BFGS estimates the gradient by finite
-differences of the noisy objective.
+The Cox elastic net of :mod:`~homomorphepy.examples.cox` is fitted
+under threshold keys at each sigma, with the noise added to every
+number of a site's deviance reply. The loop of that module uses the
+deviance to choose its step size and to decide when to stop, and a
+noisy deviance can decide neither, so :func:`enet_fit_fixed` takes the
+step size and the number of rounds from the fit without noise and uses
+the gradient only. The fits are recorded by
+``docs/_recorded/record_dp_sweep.py`` and tabulated in ``docs/dp.qmd``.
 
 On randomness
 -------------
@@ -37,8 +41,7 @@ Two DP runs never agree on values, by construction -- the mechanism is
 randomized, so a specific coefficient is not a reproducible quantity
 and nothing here should be compared value-for-value against anything.
 What is stable, and what the tests assert, is the behavior: sigma = 0
-reproduces the lossless fit, error grows with sigma, and gradient-based
-search collapses before gradient-free search does.
+reproduces the fit without noise, and the error grows with sigma.
 """
 
 from __future__ import annotations
@@ -48,7 +51,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.optimize import minimize
 
 from homomorphepy.actors import make_threshold_master, make_worker
 from homomorphepy.context import Context, fhe_context
@@ -59,27 +61,36 @@ from homomorphepy.examples._consensus import (
     centralized,
     plain_consensus,
 )
-from homomorphepy.examples.cox import CKKS_PARAMS, COVARIATES, local_cox_nll
-from homomorphepy.examples.cox import _site_frames as _cox_sites
+from homomorphepy.examples.cox import (
+    ALPHA,
+    CKKS_PARAMS,
+    EnetFit,
+    enet_fit,
+    local_summary,
+    penalty_weight,
+    soft,
+)
+from homomorphepy.examples.cox import site_data as _cox_sites
 
 __all__ = [
     "CONSENSUS_DGP",
     "DEFAULT_DELTA",
     "SENSITIVITY",
+    "SIGMAS",
     "ConsensusSite",
     "DPFit",
     "DPConsensusFit",
     "DPConsensusResult",
     "RhoChoice",
     "admm_loop",
-    "amplification_factor",
     "budget",
     "centralized",
     "choose_rho_and_T",
-    "compare_optimizers",
     "consensus_at_sigma",
     "consensus_sweep",
+    "enet_fit_fixed",
     "fit_at_sigma",
+    "fit_without_noise",
     "plain_consensus",
     "simulate_cohort",
     "sweep",
@@ -88,10 +99,9 @@ __all__ = [
 
 DEFAULT_DELTA = 1e-5
 SENSITIVITY = 1.0  # placeholder; see the module docstring
-FINITE_DIFF_STEP = 1e-3
-NM_SIMPLEX_STEP = 0.1
-NM_RELTOL = 1e-7
-NM_MAXFEV = 500
+
+# Zero noise, then five orders of magnitude of it.
+SIGMAS = (0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0)
 
 
 def zcdp_to_epsilon(rho: float, delta: float = DEFAULT_DELTA) -> float:
@@ -125,151 +135,130 @@ def budget(
     }
 
 
-def amplification_factor(h: float = FINITE_DIFF_STEP) -> float:
-    """How much a central-difference gradient inflates function noise.
+def enet_fit_fixed(total, lam: float, alpha: float, step: float, rounds: int):
+    """The loop of :func:`~homomorphepy.examples.cox.enet_fit` at a fixed step.
 
-    ``sqrt(2)/(2h)``: at h = 1e-3 this is ~707.
+    ``rounds`` gradient steps of size ``step``, with the same
+    acceleration and restart, and no use of the deviance. Returns the
+    coefficients on the scale of the data.
     """
-    return math.sqrt(2) / (2 * h)
+    m = np.asarray(total({"kind": "moments"}), dtype=float)
+    p = (len(m) - 1) // 2
+    n = m[0]
+    sigma = np.sqrt(m[p + 1 :] / n - (m[1 : p + 1] / n) ** 2)
+
+    def gradient(gamma):
+        tot = np.asarray(
+            total({"kind": "deviance", "beta": gamma / sigma}), dtype=float
+        )
+        return tot[1:] / (2 * n * sigma)
+
+    x = np.zeros(p)
+    v = x
+    theta = 1.0
+    for _ in range(rounds):
+        x_new = soft(v - step * gradient(v), step, lam, alpha)
+        if (v - x_new) @ (x_new - x) > 0:  # restart
+            theta = 1.0
+            v = x_new
+        else:  # accelerate
+            theta_new = (1 + math.sqrt(1 + 4 * theta**2)) / 2
+            v = x_new + ((theta - 1) / theta_new) * (x_new - x)
+            theta = theta_new
+        x = x_new
+    return x / sigma
+
+
+def fit_without_noise() -> EnetFit:
+    """The fit the noisy fits are compared with.
+
+    :func:`~homomorphepy.examples.cox.enet_fit` on the sums of the
+    sites' replies in the clear. Its step size and its number of rounds
+    are the ones the fixed-step loop is given.
+    """
+    sites = _cox_sites()
+
+    def plain_total(query):
+        return sum(local_summary(d, query) for d in sites.values())
+
+    return enet_fit(plain_total, penalty_weight(), ALPHA)
 
 
 @dataclass
 class DPFit:
+    """One fixed-step fit under threshold keys at noise scale ``sigma``.
+
+    ``genes_differ`` counts the genes selected by this fit or by the
+    fit without noise but not by both.
+    """
+
     sigma: float
-    method: str
-    coefficients: dict[str, float]
-    centralized: dict[str, float]
+    beta: np.ndarray = field(repr=False)
+    rounds: int
+    n_selected: int
+    genes_differ: int
     max_abs_diff: float
-    sign_agreement: int
-    n_queries: int
-    converged: bool
     epsilon: float
     context: Context = field(repr=False)
 
 
 def fit_at_sigma(
     sigma: float,
-    method: str = "Nelder-Mead",
+    reference: EnetFit | None = None,
     seed: int = 1,
     delta: float = DEFAULT_DELTA,
 ) -> DPFit:
-    """Fit the threshold-Cox model with per-site Gaussian noise.
+    """Fit the Cox elastic net under threshold keys with per-site noise.
 
-    Each site adds ``N(0, sigma^2/N)`` to its local negative
-    log-likelihood before encryption, so the decrypted aggregate
-    carries ``N(0, sigma^2)``.
+    Each site adds an independent ``N(0, sigma^2/N)`` draw to each
+    number of its deviance reply before encryption, so each number of
+    the decrypted sum carries ``N(0, sigma^2)``. ``reference`` is the
+    fit without noise; it is computed if not given.
     """
+    if reference is None:
+        reference = fit_without_noise()
     sites = _cox_sites()
     names = list(sites)
     n_sites = len(names)
+    p = next(iter(sites.values()))["x"].shape[1]
     rng = np.random.default_rng(seed)
     scale = sigma / math.sqrt(n_sites)
 
-    def noisy_local(data, beta):
-        value = local_cox_nll(data, beta)
-        if value is None or math.isnan(value):
-            return math.nan
-        return value + (rng.normal(0.0, scale) if sigma > 0 else 0.0)
+    def noisy_summary(data, query):
+        value = local_summary(data, query)
+        if query["kind"] == "deviance" and sigma > 0:
+            value = value + rng.normal(0.0, scale, size=len(value))
+        return value
 
     ctx = fhe_context("CKKS", **CKKS_PARAMS)
-    workers = [make_worker(n, sites[n], noisy_local) for n in names]
+    workers = [make_worker(n, sites[n], noisy_summary) for n in names]
     master = make_threshold_master("Aggregator", ctx, workers)
 
-    calls = {"n": 0}
+    # Every round is one decrypted release of p + 1 numbers.
+    def total(query):
+        return master.aggregate(
+            query, length=2 * p + 1 if query["kind"] == "moments" else p + 1
+        )
 
-    def objective(beta):
-        calls["n"] += 1
-        v = master.aggregate(np.asarray(beta, dtype=float))
-        return 1e12 if (v is None or math.isnan(v)) else float(v)
-
-    # The finite-difference step is LOAD-BEARING here, unlike in
-    # examples/cox.py where sweeping it changed nothing. Without DP
-    # noise the encrypted objective is accurate to ~1e-13 and any step
-    # works. Under DP the gradient noise is the function noise divided
-    # by h, so scipy's default (~1.5e-8) amplifies sigma by ~7e7 and
-    # destroys the gradient even at sigma = 1e-4 -- the optimizer then
-    # returns x0 unchanged and still reports success. At h = 1e-3 the
-    # amplification is ~707x, which is survivable; the constant is
-    # load-bearing rather than decorative here.
-    x0 = np.zeros(len(COVARIATES))
-    fun = objective
-    if method == "BFGS":
-        options = {"gtol": 1e-4, "finite_diff_rel_step": FINITE_DIFF_STEP}
-    elif method == "L-BFGS-B":
-        options = {"ftol": 1e-9, "finite_diff_rel_step": FINITE_DIFF_STEP}
-    elif method == "Nelder-Mead":
-        # Starting simplex: NM_SIMPLEX_STEP added to one coordinate per
-        # vertex. Stop when the spread of objective values over the
-        # simplex is at most NM_RELTOL * (|f(x0)| + NM_RELTOL), or after
-        # NM_MAXFEV evaluations. f(x0) is evaluated once and reused as
-        # the first simplex vertex, so it costs one query, not two.
-        f0 = objective(x0)
-        first = {"pending": True}
-
-        def fun(beta):
-            if first["pending"] and np.array_equal(beta, x0):
-                first["pending"] = False
-                return f0
-            return objective(beta)
-
-        options = {
-            "initial_simplex": np.vstack([x0, x0 + NM_SIMPLEX_STEP * np.eye(len(x0))]),
-            "xatol": np.inf,
-            "fatol": NM_RELTOL * (abs(f0) + NM_RELTOL),
-            "maxfev": NM_MAXFEV,
-        }
-    else:
-        raise ValueError(f"unsupported method {method!r}")
-    fit = minimize(fun, x0=x0, method=method, options=options)
-    beta_hat = np.asarray(fit.x, dtype=float)
-
-    # Centralized cleartext fit: what DP is degrading away from.
-    from statsmodels.duration.hazard_regression import PHReg
-
-    from homomorphepy.fixtures import load_dlbcl
-
-    df = load_dlbcl()
-    ref = PHReg(
-        df["time"].to_numpy(dtype=float),
-        np.column_stack([df[c].to_numpy(dtype=float) for c in COVARIATES]),
-        status=df["status"].to_numpy(dtype=int),
-        strata=df["Subgroup"].cat.codes.to_numpy(),
-        ties="efron",
-    ).fit()
-    beta_ref = np.asarray(ref.params, dtype=float)
-
+    beta = enet_fit_fixed(
+        total, penalty_weight(), ALPHA, step=reference.step, rounds=reference.rounds
+    )
     return DPFit(
         sigma=sigma,
-        method=method,
-        coefficients=dict(zip(COVARIATES, beta_hat.tolist(), strict=True)),
-        centralized=dict(zip(COVARIATES, beta_ref.tolist(), strict=True)),
-        max_abs_diff=float(np.max(np.abs(beta_hat - beta_ref))),
-        # How many coefficients still land on the correct side of zero:
-        # the qualitative conclusion, which survives longer than the
-        # point estimates do.
-        sign_agreement=int(np.sum(np.sign(beta_hat) == np.sign(beta_ref))),
-        n_queries=calls["n"],
-        converged=bool(fit.success),
-        epsilon=budget(calls["n"], sigma, delta)["epsilon"],
+        beta=beta,
+        rounds=reference.rounds,
+        n_selected=int(np.count_nonzero(beta)),
+        genes_differ=int(np.sum((beta != 0) != (reference.beta != 0))),
+        max_abs_diff=float(np.max(np.abs(beta - reference.beta))),
+        epsilon=budget(reference.rounds, sigma, delta)["epsilon"],
         context=ctx,
     )
 
 
-def sweep(
-    sigmas=(0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0),
-    method: str = "Nelder-Mead",
-    seed: int = 1,
-) -> list[DPFit]:
+def sweep(sigmas=SIGMAS, seed: int = 1) -> list[DPFit]:
     """Fit at zero noise and across five orders of magnitude of noise."""
-    return [fit_at_sigma(s, method=method, seed=seed) for s in sigmas]
-
-
-def compare_optimizers(sigma: float = 1e-4, seed: int = 1) -> dict[str, DPFit]:
-    """Gradient-based vs gradient-free search at the same noise scale."""
-    return {
-        "BFGS": fit_at_sigma(sigma, method="BFGS", seed=seed),
-        "Nelder-Mead": fit_at_sigma(sigma, method="Nelder-Mead", seed=seed),
-    }
+    reference = fit_without_noise()
+    return [fit_at_sigma(s, reference=reference, seed=seed) for s in sigmas]
 
 
 # ---------------------------------------------------------------------
@@ -461,26 +450,13 @@ def consensus_sweep(
 
 
 if __name__ == "__main__":  # pragma: no cover
+    print("sigma sweep under threshold keys, against the fit without noise")
     print(
-        f"finite-difference noise amplification at h={FINITE_DIFF_STEP:g}: "
-        f"{amplification_factor():.0f}x\n"
+        f"{'sigma':>8}{'rounds':>8}{'genes':>7}{'differ':>8}"
+        f"{'max|diff|':>12}{'epsilon':>14}"
     )
-
-    print("sigma sweep (Nelder-Mead), against the centralized cleartext fit")
-    print(f"{'sigma':>8}{'max|diff|':>12}{'signs ok':>10}{'queries':>9}{'epsilon':>14}")
     for f in sweep():
         print(
-            f"{f.sigma:>8g}{f.max_abs_diff:>12.4f}{f.sign_agreement:>7}/5"
-            f"{f.n_queries:>9}{f.epsilon:>14.3g}"
-        )
-
-    print("\ngradient-based vs gradient-free at sigma = 1e-4")
-    both = compare_optimizers(1e-4)
-    print(
-        f"{'method':>14}{'max|diff|':>12}{'signs ok':>10}{'queries':>9}{'epsilon':>14}"
-    )
-    for name, f in both.items():
-        print(
-            f"{name:>14}{f.max_abs_diff:>12.4f}{f.sign_agreement:>7}/5"
-            f"{f.n_queries:>9}{f.epsilon:>14.3g}"
+            f"{f.sigma:>8g}{f.rounds:>8}{f.n_selected:>7}{f.genes_differ:>8}"
+            f"{f.max_abs_diff:>12.2e}{f.epsilon:>14.3g}"
         )

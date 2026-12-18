@@ -7,123 +7,139 @@ title: "Distributed Cox Regression with Threshold Key Generation"
 import os
 
 os.environ.setdefault("OMP_NUM_THREADS", "2")
+
+# The encrypted fits take over a thousand rounds across twenty sites.
+# Their results are read from the recorded run, written by
+# docs/_recorded/record_cox.py from the same code.
+import json
+from pathlib import Path
+
+recorded = json.loads(Path("_recorded/cox_fits.json").read_text())
+rec = recorded["threshold"]
 ```
 
 ## Introduction
 
-The [Cox page](cox.qmd) fits a stratified Cox model across three sites
-under CKKS. There the master holds the secret key and decrypts the
-encrypted sum at every iteration of the optimizer, so the master must
-be trusted not to decrypt anything else, such as a single site's
-contribution.
+The [Cox page](cox.qmd) fits a study-stratified Cox model with the
+elastic net penalty across the sites of the ovarian cancer data, under
+CKKS. There the master holds the secret key and decrypts the encrypted
+sum at every round, so it must be trusted not to decrypt anything
+else, such as a single site's reply.
 
-On this page the three sites generate the CKKS key pair jointly, and
-each keeps its own share of the secret key. No single party holds the
+On this page the sites generate the CKKS key pair jointly, and each
+keeps its own share of the secret key. No single party holds the
 whole key. The master becomes an aggregator: it adds the encrypted
-contributions and collects the sites' partial decryptions, but it
-cannot decrypt anything by itself.
+replies and collects the sites' partial decryptions, but it cannot
+decrypt anything by itself.
 
-The data and the model are the same as on the [Cox page](cox.qmd).
-Only who can decrypt changes.
+The data, the model, the site function and the optimizer are those of
+the [Cox page](cox.qmd). Only who can decrypt changes.
 
 ## Threat model
 
-Three sites and one untrusted aggregator:
+There are $S$ sites and one aggregator.
 
-- **Sites $1, 2, 3$** each hold private patient data and a secret key
-  share $\mathit{sk}_i$. They are honest-but-curious among themselves
-  and toward the aggregator.
-- **Aggregator** holds no secret-key material. It receives the
-  encrypted contributions, adds them, and sends the sum back to the
-  sites for partial decryption. The encrypted values it handles tell
-  it nothing on their own.
+- Each site $s$ holds its patients' records and a share
+  $\mathit{sk}_s$ of the secret key. The sites follow the protocol,
+  but each may try to learn about the others' data from what it
+  receives.
+- The aggregator holds no secret-key material. It receives the
+  encrypted replies, adds them, and sends the sum back to the sites
+  for partial decryption.
 
 What the aggregator sees, by stage:
 
-1. Encrypted local contributions
-   $\mathit{ct}_i = E_{\mathit{pk}_{1..n}}(\ell_i)$. None decryptable alone.
-2. The encrypted sum $\mathit{ct}_{\text{sum}} = \boxplus_i \mathit{ct}_i$.
-   Not decryptable alone.
-3. Partial decryptions $\rho_i$ contributed by each site. Not
-   decryptable individually.
-4. After combining the partial decryptions, the sum
-   $\ell(\beta) = \sum_i \ell_i$ in the clear.
+1. The encrypted replies $\mathit{ct}_s$, one from each site. It can
+   decrypt none of them.
+2. The encrypted sum $\mathit{ct}_{\text{sum}}$. It cannot decrypt
+   this either.
+3. A partial decryption of the sum from each site. No proper subset
+   of them gives the sum.
+4. After it combines all $S$ partial decryptions, the sum in the
+   clear.
 
-Step 4 reveals $\ell(\beta)$ to the aggregator, which is what the
-master saw on the [Cox page](cox.qmd). The difference is that no
-single party can decrypt an individual contribution or any
-intermediate value. That takes a partial decryption from every site.
+Stage 4 gives the aggregator what the master saw on the [Cox
+page](cox.qmd): each gene's sum and sum of squares over all patients,
+and at every round the deviance and its gradient summed over the
+sites. Decrypting a single site's reply, or any other encrypted
+value, would take a partial decryption of that value from every site.
 
-## The Cox setup (same DLBCL data as the Cox page)
+## The data, the model and the code
+
+`site_data()` returns each site's rows as on the [Cox page](cox.qmd):
+its expression matrix and a `CoxDeviance` object built from its own
+survival times.
 
 ```{python}
 import numpy as np
-from homomorphepy import load_dlbcl, site_order
+import pandas as pd
+from homomorphepy.examples import cox
 
-df = load_dlbcl()
-COVARIATES = ["GCB_sig", "LN_sig", "Prolif_sig", "BMP6", "MHC2_sig"]
+site_data = cox.site_data()
+n = sum(d["x"].shape[0] for d in site_data.values())
+p = next(iter(site_data.values()))["x"].shape[1]
+```
 
-def site_frame(name):
-    m = (df["Subgroup"] == name).to_numpy()
-    return {
-        "time":   df["time"].to_numpy(dtype=float)[m],
-        "status": df["status"].to_numpy(dtype=int)[m],
-        "X":      np.column_stack([df[c].to_numpy(dtype=float)[m]
-                                   for c in COVARIATES]),
-    }
+The data are the `{python} f"{n:,}"` women with high-grade serous
+ovarian cancer of @Millstein2020, from `{python} len(site_data)`
+contributing studies, with overall survival and the expression of
+`{python} p` genes. The model has one baseline hazard per study and
+the elastic net penalty. The mixing weight $\alpha$, the penalty
+weight $\lambda$ chosen by cross-validation, and the reference fit to
+compare with are those of the [Cox page](cox.qmd).
 
-cox_data = {name: site_frame(name) for name in site_order()}
+```{python}
+alpha = cox.ALPHA
+lam = cox.penalty_weight()
+beta_reference = np.asarray(cox.reference()["beta_reference"])
+alpha, lam
+```
+
+The site function `local_summary()` and the master's loop `enet_fit()`
+of the [Cox page](cox.qmd) are in `homomorphepy.examples.cox`.
+
+```{python}
+from homomorphepy.examples.cox import enet_fit, local_summary
 ```
 
 ## The protocol
 
-**Setup** (once):
+Key generation, once:
 
-1. Site 1 calls `KeyGen()` to produce its keypair
+1. The first site calls `KeyGen()` and obtains
    $(\mathit{pk}_1, \mathit{sk}_1)$.
-2. Site 2 calls `MultipartyKeyGen(pk_1)` to produce
-   $(\mathit{pk}_{12}, \mathit{sk}_2)$.
-3. Site 3 calls `MultipartyKeyGen(pk_12)` to produce
-   $(\mathit{pk}_{123}, \mathit{sk}_3)$.
-4. The final $\mathit{pk}_{123}$ is the **joint public key**. Each
-   site keeps its own $\mathit{sk}_i$.
+2. Each later site $s$ calls `MultipartyKeyGen(pk)` with the public
+   key of its predecessor and obtains
+   $(\mathit{pk}_{1..s}, \mathit{sk}_s)$.
+3. The last public key, $\mathit{pk}_{1..S}$, is the *joint public
+   key*. Each site keeps its own $\mathit{sk}_s$.
 
-**Per query** (called inside the optimizer):
+At each round:
 
-1. Each site $i$ computes its local Cox negative log-likelihood
-   $\ell_i(\beta)$ and encrypts it under the joint public key.
-2. The aggregator sums the encrypted contributions homomorphically.
-3. Each site partial-decrypts the sum using its own $\mathit{sk}_i$.
-4. The aggregator fuses the partials to recover $\ell(\beta)$.
+1. Each site computes its reply to the query and encrypts it under
+   the joint public key.
+2. The aggregator adds the encrypted replies.
+3. Each site computes a partial decryption of the sum with its own
+   $\mathit{sk}_s$.
+4. The aggregator combines the partial decryptions into the sum.
 
-`make_threshold_master()` runs this chain across the sites in one
-call and returns a `ThresholdMaster` holding the joint public key.
-Each site keeps the share it generated. To decrypt, the master asks
-every site for a partial decryption and combines them. This happens
-inside the `decrypt()` method, so the `aggregate()` runner from the
-Cox page works unchanged.
+`make_threshold_master()` runs the key generation across the sites
+and returns a `ThresholdMaster` that holds the joint public key. The
+steps of a round happen inside `master.aggregate()`, so the code of
+the fit is that of the [Cox page](cox.qmd).
 
 ## Implementation
 
-```{python}
-from statsmodels.duration.hazard_regression import PHReg
-
-def local_cox_nll(data, beta):
-    b = np.asarray(beta, dtype=float).ravel()
-    model = PHReg(data["time"], data["X"],
-                  status=data["status"], ties="efron")
-    return float(-model.loglike(b))
-```
-
-The CKKS context is the one from the Cox page. The chained
+The CKKS context is the one from the [Cox page](cox.qmd). The chained
 `MultipartyKeyGen()` calls need the `MULTIPARTY` feature, which
 `make_threshold_master()` enables on the context it is given:
 
 ```{python}
+#| eval: false
 from homomorphepy import fhe_context, make_worker, make_threshold_master
 
 cc = fhe_context("CKKS", multiplicative_depth=1, scaling_mod_size=59,
-                 first_mod_size=60, batch_size=8)
+                 first_mod_size=60, batch_size=2048)
 ```
 
 The sites come first, because the joint public key is built from
@@ -131,123 +147,89 @@ them. `make_threshold_master()` then takes the sites and returns the
 master.
 
 ```{python}
-workers = [make_worker(name, data, local_cox_nll)
-           for name, data in cox_data.items()]
+#| eval: false
+workers = [make_worker(name, data, local_summary)
+           for name, data in site_data.items()]
 
 master = make_threshold_master("Aggregator", cc, workers)
 ```
 
-The check below confirms that the master has no attribute holding key
-shares and that the GCB site holds its own share:
+The check below confirms that the master has no attribute that holds
+key shares and that every site holds its own:
 
 ```{python}
-share_check = dict(master_holds_shares = hasattr(master, "_share"),
-                   gcb_holds_own_share = workers[0].has_share)
+#| eval: false
+share_check = dict(master_holds_shares=hasattr(master, "_share"),
+                   sites_hold_own_shares=all(w.has_share for w in workers))
 share_check
-```
-
-## Iterative MLE through the threshold protocol
-
-The optimizer code is the same as on the Cox page. Only the master
-class differs.
-
-```{python}
-from scipy.optimize import minimize
-
-def encrypted_nll(beta):
-    value = master.aggregate(np.asarray(beta, dtype=float))
-    return 1e12 if (value is None or np.isnan(value)) else float(value)
-
-fit = minimize(encrypted_nll, x0=np.zeros(len(COVARIATES)),
-               method="L-BFGS-B", options={"ftol": 1e-9})
-beta_hat = np.asarray(fit.x)
-```
-
-Standard errors come from the Hessian of the encrypted objective at
-the fit, as on the Cox page:
-
-```{python}
-import pandas as pd
-from homomorphepy.examples.cox import fd_hessian
-
-se = np.sqrt(np.diag(np.linalg.inv(fd_hessian(encrypted_nll, beta_hat))))
-pd.DataFrame({"estimate": beta_hat, "std. error": se}, index=COVARIATES)
-```
-
-```{python}
-float(-fit.fun)
-```
-
-## Comparison with the cleartext fit
-
-As on the Cox page, the check is the identical `minimize()` objective
-with the encrypted aggregation replaced by an ordinary sum of the
-three sites' cleartext values.
-
-```{python}
-def cleartext_nll(beta):
-    return sum(local_cox_nll(d, beta) for d in cox_data.values())
-
-fit_plain = minimize(cleartext_nll, x0=np.zeros(len(COVARIATES)),
-                     method="L-BFGS-B", options={"ftol": 1e-9})
-beta_plain = np.asarray(fit_plain.x)
 ```
 
 ```{python}
 #| echo: false
-enc_diff = np.abs(beta_hat - beta_plain)
+dict(master_holds_shares=rec["master_holds_shares"],
+     sites_hold_own_shares=rec["sites_hold_own_shares"])
+```
+
+## The fit under threshold keys
+
+```{python}
+#| eval: false
+def encrypted_total(query):
+    return master.aggregate(
+        query, length=2 * p + 1 if query["kind"] == "moments" else p + 1)
+
+fit_enc = enet_fit(encrypted_total, lam, alpha)
+```
+
+The chunks of this section and the previous one are not run when this
+page is built. They are the code of `cox.run(backend="threshold")`,
+and the results shown are the ones recorded from that call by
+`docs/_recorded/record_cox.py`.
+
+```{python}
+from types import SimpleNamespace
+
+fit_enc = SimpleNamespace(beta=np.asarray(rec["beta"]), rounds=rec["rounds"])
+fit_single = SimpleNamespace(beta=np.asarray(recorded["ckks"]["beta"]),
+                             rounds=recorded["ckks"]["rounds"])
+```
+
+## Comparison
+
+The fit to compare with runs the same loop on the sum of the sites'
+replies in the clear.
+
+```{python}
+def plain_total(query):
+    return sum(local_summary(d, query) for d in site_data.values())
+
+fit_plain = enet_fit(plain_total, lam, alpha)
+```
+
+```{python}
+#| echo: false
+fits = {"in the clear": fit_plain,
+        "encrypted, the master holds the key": fit_single,
+        "encrypted, the sites hold key shares": fit_enc}
+# The sentence after the table states these two facts.
+assert len({f.rounds for f in fits.values()}) == 1
+assert all(np.array_equal(f.beta != 0, beta_reference != 0)
+           for f in fits.values())
 pd.DataFrame({
-    "minimize(), threshold": beta_hat,
-    "minimize(), cleartext": beta_plain,
-    "absolute difference": [f"{d:.2e}" for d in enc_diff],
-}, index=pd.Index(COVARIATES, name="coefficient")).round(7)
+    "Rounds": [f.rounds for f in fits.values()],
+    "Genes selected": [int((f.beta != 0).sum()) for f in fits.values()],
+    "Largest difference from the fit in the clear": [
+        f"{np.max(np.abs(f.beta - fit_plain.beta)):.1e}" for f in fits.values()],
+    "Largest difference from the reference fit": [
+        f"{np.max(np.abs(f.beta - beta_reference)):.1e}" for f in fits.values()],
+}, index=pd.Index(list(fits), name="Sum of the sites' replies"))
 ```
 
-The threshold fit agrees with the cleartext fit to within
-`{python} f"{enc_diff.max():.2e}"` in every coefficient.
-
-```{python}
-assert enc_diff.max() < 1e-4
-```
-
-## The same run, in one call
-
-```{python}
-from homomorphepy.examples import cox
-
-result = cox.run(backend="threshold")
-result.loglik_encrypted, result.loglik_centralized, result.max_abs_difference
-```
-
-## Discussion
-
-1. **No single party holds the decryption key.** Each site generated
-   its own share and kept it; the master holds only the joint public
-   key, and has no attribute in which a share could sit. Encrypted
-   intermediate values are undecryptable by any single party in the
-   system, the aggregator included.
-2. **The fit does not change.** The coefficients agree with the
-   cleartext fit of the same objective to CKKS precision.
-3. **Same optimizer, same callback shape, same code structure.**
-   Compared to the Cox page only the setup changed: the workers are
-   built first and handed to `make_threshold_master()` instead of
-   being wired to a `make_ckks_master()` afterwards, because the joint
-   key cannot exist before the sites do. The optimizer sees nothing
-   different.
-
-## Limitations
-
-- **The aggregator sees $\ell(\beta)$ at every iteration.** That is
-  the function value `minimize()` asks for. The individual site
-  contributions stay hidden. Hiding $\ell(\beta)$ as well would
-  require running the optimizer on encrypted values, which is possible
-  but considerably more complex.
-- **Honest-but-curious is the trust model.** Sites are assumed to
-  follow the protocol. A malicious site could submit a corrupted
-  partial decryption to break the fit; detecting this requires
-  additional protocol machinery (commitments, zero-knowledge proofs)
-  that this page does not implement.
-- **Output privacy is unchanged.** The released coefficients
-  $\hat\beta$ are the same as the cleartext fit. Output-level attacks
-  (membership inference, model inversion) remain in scope and motivate
-  the differential-privacy demonstrations elsewhere in the package.
+The three fits take the same number of rounds and select the genes
+that the reference fit selects. Key generation across the
+`{python} len(site_data)` sites took
+`{python} f"{rec['keygen_seconds']:.2g}"` seconds. The fit under
+threshold keys took `{python} round(rec["seconds"])` seconds, or
+`{python} f"{rec['seconds'] / rec['rounds']:.2g}"` seconds per round;
+with one key held by the master it took
+`{python} round(recorded["ckks"]["seconds"])` seconds.

@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use homomorphepy, please cite the paper below."
 type: software
 title: "homomorphepy"
-version: "1.0"
+version: "1.1.0"
 license: MIT
 repository-code: "https://github.com/bnaras/homomorphepy"
 url: "https://bnaras.github.io/homomorphepy"

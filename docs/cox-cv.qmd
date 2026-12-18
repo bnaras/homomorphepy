@@ -1,0 +1,335 @@
+---
+title: "Federated Cross-Validation for the Cox Elastic Net"
+---
+
+```{python}
+#| include: false
+import os
+
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+
+# The cross-validation under threshold keys takes tens of thousands of
+# encrypted rounds. Its result is read from the recorded run, written
+# by docs/_recorded/record_cox_cv.py from the same code.
+import json
+from pathlib import Path
+
+rec = json.loads(Path("_recorded/cox_cv_run.json").read_text())
+```
+
+## The statistical problem
+
+The [Cox page](cox.qmd) and the [Cox threshold page](cox-threshold.qmd)
+fit a study-stratified Cox model with the elastic net penalty across
+the sites of the ovarian cancer data, at a given penalty weight
+$\lambda$. This page chooses $\lambda$ across the sites.
+
+In $K$-fold cross-validation the patients are divided into $K$ folds.
+For each fold $k$ the model is fitted to the patients outside the
+fold, along a decreasing sequence $\lambda_1 > \lambda_2 > \dots$,
+and each fit $\hat\beta_{-k}(\lambda_j)$ is scored on the patients in
+the fold. For the Cox model the usual score of a fit
+[@SimonFriedmanHastieTibshirani2011] is the difference between its
+deviance on all patients and its deviance on the patients outside the
+fold,
+
+$$
+\mathrm{cv}_k(\lambda_j) \;=\; \frac{1}{n_k}
+  \Bigl[ D\bigl(\hat\beta_{-k}(\lambda_j)\bigr)
+       - D_{-k}\bigl(\hat\beta_{-k}(\lambda_j)\bigr) \Bigr],
+$$
+
+where $n_k$ is the number of patients in fold $k$. The
+cross-validation curve is the mean of the $\mathrm{cv}_k$ over the
+folds, weighted by $n_k$, and $\lambda$ is the value that minimizes
+it.
+
+With one baseline hazard per site, $D$ and $D_{-k}$ are sums over the
+sites, and so are the $n_k$. Each fit is the fit of the [Cox
+page](cox.qmd) on a subset of every site's records. So the whole
+procedure runs on sums over the sites, provided each site knows which
+of its own patients are in which fold.
+
+## The data and the folds
+
+```{python}
+import numpy as np
+import pandas as pd
+from coxdev import CoxDeviance
+from homomorphepy import load_json, load_otta, load_otta_gex, site_order
+from homomorphepy.examples import cox
+
+df = load_otta()
+gex, patients, genes = load_otta_gex()
+n, p = gex.shape
+alpha = cox.ALPHA
+nfolds = 5
+```
+
+The data are the `{python} f"{n:,}"` women with high-grade serous
+ovarian cancer of @Millstein2020, from `{python} len(site_order())`
+contributing studies, with overall survival and the expression of
+`{python} p` genes; the [Cox page](cox.qmd) describes them. The
+mixing weight is $\alpha$ = `{python} alpha`, as there.
+
+Each site assigns its own patients to the `{python} nfolds` folds,
+within survival status, and tells no one. The assignment used on this
+page ships with the package, so that every run uses the same folds. A
+site holds one `CoxDeviance` object for its patients outside each
+fold, and one for all of its patients, under fold 0.
+
+```{python}
+foldid = np.asarray(load_json("otta_folds")["foldid"])
+
+def site_rows(name):
+    m = (df["site"] == name).to_numpy()
+    time = df["time"].to_numpy(dtype=float)[m]
+    status = df["status"].to_numpy(dtype=int)[m]
+    fold = foldid[m]
+    return {"x": gex[m], "fold": fold,
+            "cox": {k: CoxDeviance(event=time[fold != k],
+                                   status=status[fold != k],
+                                   tie_breaking="breslow")
+                    for k in range(nfolds + 1)}}
+
+site_data = {name: site_rows(name) for name in site_order()}
+```
+
+## The protocol
+
+Keys are generated as on the [Cox threshold page](cox-threshold.qmd):
+each site holds a share of the secret key, and the aggregator holds
+none. Every reply below is encrypted under the joint public key, the
+aggregator adds the replies, and the sum is decrypted with a partial
+decryption from every site.
+
+1. The aggregator obtains the sequence of penalty weights from two
+   rounds on all records: the moments query of the [Cox
+   page](cox.qmd), and the deviance and gradient at $\beta = 0$. The
+   largest weight is the smallest at which no gene enters the model,
+   and the sequence decreases from it in equal steps on the log scale.
+2. For each fold $k$ and each $\lambda_j$ in turn, the aggregator
+   runs the fit of the [Cox page](cox.qmd), with each site computing
+   on its patients outside fold $k$. The fit at $\lambda_j$ starts
+   from the fit at $\lambda_{j-1}$.
+3. After each fit, one more round returns the deviance at
+   $\hat\beta_{-k}(\lambda_j)$ on all patients, the deviance on the
+   patients outside fold $k$, and $n_k$.
+4. The aggregator stops going down the sequence when the minimum of
+   the curve lies `patience` values back.
+
+Besides what it sees on the [Cox threshold page](cox-threshold.qmd),
+the aggregator sees the same sums restricted to the patients outside
+each fold, and the three numbers of step 3 for every fold and
+$\lambda_j$. All are sums over all the sites.
+
+## What a site computes
+
+The site function and the loop of the [Cox page](cox.qmd) are in
+`homomorphepy.examples.cox`.
+
+```{python}
+from homomorphepy.examples.cox import enet_fit, local_summary
+```
+
+A query now names a fold. The site answers the two queries of the
+[Cox page](cox.qmd) on its patients outside that fold; fold 0 stands
+for no fold, that is, all of its patients. The third kind of query is
+step 3 of the protocol.
+
+```{python}
+def local_summary_cv(data, query):
+    outside = data["fold"] != query["fold"]
+    rows = {"x": data["x"][outside], "cox": data["cox"][query["fold"]]}
+    if query["kind"] in ("moments", "deviance"):
+        return local_summary(rows, query)
+    if query["kind"] == "heldout":
+        everyone = {"x": data["x"], "cox": data["cox"][0]}
+        at = {"kind": "deviance", "beta": query["beta"]}
+        return np.array([local_summary(everyone, at)[0],
+                         local_summary(rows, at)[0],
+                         np.count_nonzero(~outside)])
+```
+
+## What the aggregator computes
+
+`lambda_sequence()` is step 1 of the protocol: `nlambda = 60` values,
+the last $10^{-4}$ times the first.
+
+```{python}
+def lambda_sequence(total, alpha, nlambda=60, ratio=1e-4):
+    m = np.asarray(total({"kind": "moments", "fold": 0}))
+    p = (len(m) - 1) // 2
+    n = m[0]
+    sigma = np.sqrt(m[p + 1:] / n - (m[1:p + 1] / n) ** 2)
+    at_zero = np.asarray(total({"kind": "deviance", "beta": np.zeros(p),
+                                "fold": 0}))
+    lambda_max = np.max(np.abs(at_zero[1:] / (2 * n * sigma))) / alpha
+    return lambda_max * ratio ** (np.arange(nlambda) / (nlambda - 1))
+```
+
+`cv_path()` is steps 2 to 4. It calls `enet_fit()` of the [Cox
+page](cox.qmd) with a `total` that adds the fold to every query.
+
+```{python}
+from types import SimpleNamespace
+
+def cv_path(total, lam, alpha, nfolds, tol=1e-5, patience=5):
+    def in_fold(k):
+        return lambda query: total({**query, "fold": k})
+
+    fits = [None] * nfolds                  # the latest fit of each fold
+    cvraw = np.full((nfolds, len(lam)), np.nan)
+    rounds = np.zeros((nfolds, len(lam)), dtype=int)
+    n_k = np.zeros(nfolds)
+    cvm = np.full(len(lam), np.nan)
+    cvsd = np.full(len(lam), np.nan)
+    for j in range(len(lam)):
+        for k in range(nfolds):
+            fits[k] = enet_fit(in_fold(k + 1), lam[j], alpha,
+                               start=fits[k], tol=tol)
+            h = np.asarray(in_fold(k + 1)({"kind": "heldout",
+                                           "beta": fits[k].beta}))
+            cvraw[k, j] = (h[0] - h[1]) / h[2]
+            n_k[k] = h[2]
+            rounds[k, j] = fits[k].rounds + 1
+        cvm[j] = np.average(cvraw[:, j], weights=n_k)
+        cvsd[j] = np.sqrt(np.average((cvraw[:, j] - cvm[j]) ** 2, weights=n_k)
+                          / (nfolds - 1))
+        done = j + 1
+        if j - np.argmin(cvm[:done]) >= patience:
+            break
+    return SimpleNamespace(lam=lam[:done], cvm=cvm[:done], cvsd=cvsd[:done],
+                           rounds=rounds[:, :done],
+                           index_min=int(np.argmin(cvm[:done])))
+```
+
+The fits inside the cross-validation stop at `tol = 1e-5`, a looser
+tolerance than that of the final fit. `index_min` counts from zero.
+
+## The cross-validation in the clear
+
+First the procedure runs on the sums of the sites' replies in the
+clear.
+
+```{python}
+import time
+
+def plain_total(query):
+    return sum(local_summary_cv(d, query) for d in site_data.values())
+
+started = time.perf_counter()
+lam_seq = lambda_sequence(plain_total, alpha)
+cv_clear = cv_path(plain_total, lam_seq, alpha, nfolds)
+clear_seconds = time.perf_counter() - started
+```
+
+## The cross-validation under threshold keys
+
+A reply has $2p + 1$, $p + 1$ or 3 numbers, according to the kind of
+query.
+
+```{python}
+#| eval: false
+from homomorphepy import fhe_context, make_worker, make_threshold_master
+
+cc = fhe_context("CKKS", multiplicative_depth=1, scaling_mod_size=59,
+                 first_mod_size=60, batch_size=2048)
+workers = [make_worker(name, data, local_summary_cv)
+           for name, data in site_data.items()]
+master = make_threshold_master("Aggregator", cc, workers)
+
+lengths = {"moments": 2 * p + 1, "deviance": p + 1, "heldout": 3}
+enc_rounds = 0
+
+def encrypted_total(query):
+    global enc_rounds
+    enc_rounds += 1
+    return master.aggregate(query, length=lengths[query["kind"]])
+
+lam_enc = lambda_sequence(encrypted_total, alpha)
+cv_enc = cv_path(encrypted_total, lam_enc, alpha, nfolds)
+```
+
+This chunk is not run when this page is built. It is the code of
+`cox_cv.run()` in `homomorphepy.examples`, and the result below is the
+one recorded from that call by `docs/_recorded/record_cox_cv.py`.
+
+```{python}
+lam_enc = np.asarray(rec["lambda_all"])
+cv_enc = SimpleNamespace(lam=np.asarray(rec["lam"]), cvm=np.asarray(rec["cvm"]),
+                         cvsd=np.asarray(rec["cvsd"]), index_min=rec["index_min"])
+enc_rounds, enc_seconds = rec["rounds"], rec["seconds"]
+```
+
+## Cross-validation on all records
+
+The curves are compared with a reference cross-validation that ships
+with the package: the same folds and the same penalty weights, each
+fit made on all records outside the fold by the coordinate descent
+algorithm of @SimonFriedmanHastieTibshirani2011, run to a tight
+convergence tolerance.
+
+```{python}
+from homomorphepy import load_golden
+
+_ref = load_golden("cox_cv_reference")["reference"]
+cv_reference = SimpleNamespace(lam=np.asarray(_ref["lambda"]),
+                               cvm=np.asarray(_ref["cvm"]),
+                               cvsd=np.asarray(_ref["cvsd"]),
+                               index_min=_ref["index_min"] - 1)
+```
+
+## Comparison
+
+```{python}
+#| echo: false
+n_done = len(cv_enc.lam)
+curves = {"federated, in the clear": cv_clear,
+          "federated, under threshold keys": cv_enc,
+          "reference, on all records": cv_reference}
+# The sentences around the table state these facts.
+assert len(cv_clear.lam) == n_done and len(cv_reference.lam) == n_done
+assert len({c.index_min for c in curves.values()}) == 1
+assert np.isclose(cv_enc.lam[cv_enc.index_min], cox.penalty_weight(),
+                  rtol=1e-8, atol=0)
+pd.DataFrame({
+    "Index of the minimum": [c.index_min for c in curves.values()],
+    "λ at the minimum": [f"{c.lam[c.index_min]:.5g}" for c in curves.values()],
+    "Curve at the minimum": [f"{c.cvm[c.index_min]:.5f}" for c in curves.values()],
+    "Standard error there": [f"{c.cvsd[c.index_min]:.5f}" for c in curves.values()],
+    "Largest difference from the reference curve": [
+        f"{np.max(np.abs(c.cvm - cv_reference.cvm)):.1e}" for c in curves.values()],
+}, index=pd.Index(list(curves), name="Cross-validation"))
+```
+
+The federated procedure visited `{python} n_done` penalty weights
+before it stopped. The three curves have their minimum at the same
+weight, which is the $\lambda$ =
+`{python} f"{cox.penalty_weight():.4g}"` used on the [Cox
+page](cox.qmd).
+
+```{python}
+#| echo: false
+#| label: fig-cox-cv
+#| fig-cap: "Cross-validation curves on the ovarian cancer data. Points with bars: the federated cross-validation under threshold keys, with one standard error either side. Line: the reference cross-validation on all records. The vertical line marks the minimum."
+#| fig-width: 7
+#| fig-height: 4.5
+import matplotlib.pyplot as plt
+
+fig, ax = plt.subplots()
+lx = np.log(cv_enc.lam)
+ax.errorbar(lx, cv_enc.cvm, yerr=cv_enc.cvsd, fmt="o", markersize=4,
+            color="steelblue", linewidth=1)
+ax.plot(np.log(cv_reference.lam), cv_reference.cvm, color="black", linewidth=1)
+ax.axvline(lx[cv_enc.index_min], linestyle=":", color="black")
+ax.set_xlabel(r"$\log(\lambda)$")
+ax.set_ylabel("Partial likelihood deviance")
+plt.show()
+```
+
+The cross-validation under threshold keys took
+`{python} f"{enc_rounds:,}"` rounds and
+`{python} round(enc_seconds / 60)` minutes,
+`{python} f"{enc_seconds / enc_rounds:.2g}"` seconds per round. In the
+clear it took `{python} round(clear_seconds)` seconds.

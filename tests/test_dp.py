@@ -1,45 +1,40 @@
 """Differential privacy layered on the encrypted protocols.
 
-Two kinds of test here, deliberately separated.
+Three kinds of test here, deliberately separated.
 
-The **accounting** is pure arithmetic -- zCDP composition, the
-epsilon conversion, the finite-difference amplification factor -- and
-runs in milliseconds with no crypto at all.
+The **accounting** is pure arithmetic -- zCDP composition and the
+epsilon conversion -- and runs in milliseconds with no crypto at all.
 
-The **behavioral** claims need real fits through the encrypted
-channel and are slow, so they are marked and deselected by default.
-They assert an *ordering*, not values: DP noise is drawn afresh every
-query, so two runs never agree on numbers even within one language,
-and a value-level comparison against R would be meaningless.
+The **fixed-step loop** is checked in the clear: with the step size
+and the number of rounds of the fit without noise, and no noise, it
+has to land on that fit; with noise added to the totals, its error has
+to grow with the noise.
+
+The **encrypted** fits go through threshold keys for over a thousand
+rounds each, so they are marked slow. They assert an *ordering*, not
+values: the noise is drawn afresh every query, so a value-level
+comparison against anything would be meaningless.
 """
 
 from __future__ import annotations
 
 import math
 
+import numpy as np
 import pytest
 
 from homomorphepy import have_backend, set_thread_env
 
 set_thread_env(2)
 
-pytest.importorskip("statsmodels", reason="install the 'stats' extra")
+pytest.importorskip("coxdev", reason="install the 'stats' extra")
+pytest.importorskip("cvxpy", reason="install the 'stats' extra")
 
-from homomorphepy.examples import dp  # noqa: E402
+from homomorphepy.examples import cox, dp  # noqa: E402
 
 
 class TestAccounting:
     """zCDP composition. No crypto, no fitting."""
-
-    def test_amplification_factor_is_707_at_R_step(self):
-        # sigma*sqrt(2)/(2h) at h = 1e-3, the figure the vignette quotes.
-        assert dp.amplification_factor(1e-3) == pytest.approx(707.1, abs=0.5)
-
-    def test_amplification_grows_as_the_step_shrinks(self):
-        # Why scipy's default step (~1.5e-8) is catastrophic here: the
-        # amplification is ~7e7 rather than ~7e2.
-        assert dp.amplification_factor(1.49e-8) > 1e7
-        assert dp.amplification_factor(1e-3) < 1e3
 
     def test_zcdp_conversion_matches_the_formula(self):
         rho, delta = 0.5, 1e-5
@@ -63,50 +58,96 @@ class TestAccounting:
         assert many > few
 
     def test_zero_sigma_is_no_privacy(self):
-        # sigma = 0 is the lossless protocol: exact release, infinite
-        # epsilon. Reported rather than silently dividing by zero.
+        # sigma = 0 is the protocol without noise: exact release,
+        # infinite epsilon. Reported rather than silently dividing by
+        # zero.
         assert dp.budget(10, sigma=0.0)["epsilon"] == math.inf
 
-    def test_gradient_free_costs_budget_for_its_robustness(self):
-        # The trade the vignette draws out: Nelder-Mead survives more
-        # noise but needs far more queries, and queries are the thing
-        # composition charges for.
-        grad_based = dp.budget(150, sigma=1e-2)["epsilon"]
-        grad_free = dp.budget(4000, sigma=1e-2)["epsilon"]
-        assert grad_free > grad_based
+    def test_the_sweep_starts_without_noise(self):
+        assert dp.SIGMAS[0] == 0.0
+        assert list(dp.SIGMAS) == sorted(dp.SIGMAS)
+
+
+@pytest.fixture(scope="module")
+def plain_total():
+    sites = cox.site_data()
+
+    def total(query):
+        return sum(cox.local_summary(d, query) for d in sites.values())
+
+    return total
+
+
+@pytest.fixture(scope="module")
+def without_noise():
+    return dp.fit_without_noise()
+
+
+def fixed_fit(total, reference):
+    return dp.enet_fit_fixed(
+        total, cox.penalty_weight(), cox.ALPHA, reference.step, reference.rounds
+    )
+
+
+def noisy(total, sigma, seed=1):
+    """``total`` with N(0, sigma^2) added to each number of a deviance total."""
+    rng = np.random.default_rng(seed)
+
+    def noisy_total(query):
+        value = total(query)
+        if query["kind"] == "deviance":
+            value = value + rng.normal(0.0, sigma, size=len(value))
+        return value
+
+    return noisy_total
+
+
+class TestFixedStepLoopInTheClear:
+    """The loop the noisy fits use, on totals formed without encryption."""
+
+    def test_without_noise_it_lands_on_the_fit(self, plain_total, without_noise):
+        # No backtracking and no stopping rule, so not the same
+        # iterates; the same point to the accuracy the rounds allow.
+        # Measured 9.2e-9.
+        beta = fixed_fit(plain_total, without_noise)
+        assert float(np.max(np.abs(beta - without_noise.beta))) < 1e-7
+        assert np.array_equal(beta != 0, without_noise.beta != 0)
+
+    def test_error_grows_with_the_noise(self, plain_total, without_noise):
+        # Measured 1.2e-7, 1.2e-5 and 1.1e-3 at sigma = 1e-4, 1e-2, 1.
+        gaps = [
+            float(
+                np.max(
+                    np.abs(
+                        fixed_fit(noisy(plain_total, sigma), without_noise)
+                        - without_noise.beta
+                    )
+                )
+            )
+            for sigma in (1e-4, 1e-2, 1.0)
+        ]
+        assert gaps[0] < gaps[1] < gaps[2]
+        assert gaps[0] < 1e-5
+        assert gaps[2] > 1e-4
 
 
 @pytest.mark.slow
 @pytest.mark.openfhe
 @pytest.mark.skipif(not have_backend(), reason="openfhe not installed")
-class TestBehavior:
-    """Real fits through the encrypted channel. Minutes, not seconds."""
+class TestEncryptedFits:
+    """Real fits under threshold keys. Minutes each."""
 
-    def test_zero_sigma_reproduces_the_lossless_fit(self):
-        # The mechanical check the R vignette leads with: with the
-        # noise turned off, the DP protocol IS the lossless protocol.
-        f = dp.fit_at_sigma(0.0, method="Nelder-Mead")
-        assert f.max_abs_diff < 0.01
-        assert f.sign_agreement == 5
+    def test_zero_sigma_reproduces_the_fit_without_noise(self, without_noise):
+        f = dp.fit_at_sigma(0.0, reference=without_noise)
+        assert f.max_abs_diff < 1e-7
+        assert f.genes_differ == 0
+        assert f.rounds == without_noise.rounds
+        assert f.epsilon == math.inf
 
-    def test_gradient_based_search_collapses_before_gradient_free(self):
-        # The ordering that is the point of the example. At sigma =
-        # 1e-4 the gradient-free fit is still usable and the
-        # gradient-based one has collapsed to the starting point.
-        both = dp.compare_optimizers(1e-4)
-        assert both["Nelder-Mead"].sign_agreement > both["BFGS"].sign_agreement
-        assert both["Nelder-Mead"].max_abs_diff < both["BFGS"].max_abs_diff
-
-    def test_gradient_free_pays_in_queries(self):
-        both = dp.compare_optimizers(1e-4)
-        assert both["Nelder-Mead"].n_queries > both["BFGS"].n_queries
-        # ... and therefore in privacy budget, at equal sigma.
-        assert both["Nelder-Mead"].epsilon > both["BFGS"].epsilon
-
-    def test_accuracy_degrades_as_noise_grows(self):
-        # Monotone in the qualitative sense: the quiet end recovers the
-        # signs, the loud end does not.
-        quiet = dp.fit_at_sigma(1e-4, method="Nelder-Mead")
-        loud = dp.fit_at_sigma(1e-1, method="Nelder-Mead")
-        assert quiet.sign_agreement >= loud.sign_agreement
-        assert quiet.max_abs_diff <= loud.max_abs_diff
+    def test_accuracy_degrades_as_noise_grows(self, without_noise):
+        quiet = dp.fit_at_sigma(1e-4, reference=without_noise)
+        loud = dp.fit_at_sigma(1.0, reference=without_noise)
+        assert quiet.max_abs_diff < loud.max_abs_diff
+        assert quiet.genes_differ <= loud.genes_differ
+        # ... and more noise is a stronger guarantee.
+        assert quiet.epsilon > loud.epsilon

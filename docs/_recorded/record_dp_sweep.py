@@ -1,11 +1,10 @@
 """Record the DP noise sweep for the documentation.
 
-Fitting the threshold-Cox model once per (sigma, optimizer) pair takes
-a few minutes, and the gradient-free arm needs thousands of objective
-evaluations -- each one a full encrypt / sum / threshold-decrypt round.
-That is too slow for every documentation render, so this script runs
-the sweep once and writes ``dp_sweep.json``; ``docs/dp.qmd`` reads that
-file rather than carrying hand-typed numbers.
+Each fit of the sweep is over a thousand encrypted rounds across twenty
+sites under threshold keys, a few minutes, and the sweep has seven of
+them. That is too slow for every documentation render, so this script
+runs the sweep once and writes ``dp_sweep.json``; ``docs/dp.qmd`` reads
+that file rather than carrying hand-typed numbers.
 
 Run from the repository root::
 
@@ -26,30 +25,26 @@ from homomorphepy.examples import dp
 
 OUT = Path(__file__).with_name("dp_sweep.json")
 
-SIGMAS = (0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0)
-METHODS = ("BFGS", "Nelder-Mead")
-
 
 def main() -> None:
     started = time.monotonic()
+    reference = dp.fit_without_noise()
     rows = []
-    for method in METHODS:
-        for sigma in SIGMAS:
-            fit = dp.fit_at_sigma(sigma, method=method, seed=1)
-            rows.append(
-                {
-                    "sigma": sigma,
-                    "method": method,
-                    "n_queries": fit.n_queries,
-                    "coefficients": fit.coefficients,
-                    "centralized": fit.centralized,
-                    "max_abs_diff": fit.max_abs_diff,
-                }
-            )
-            print(
-                f"{method:<12} sigma={sigma:<7g} "
-                f"diff={fit.max_abs_diff:.3g} queries={fit.n_queries}"
-            )
+    for sigma in dp.SIGMAS:
+        fit = dp.fit_at_sigma(sigma, reference=reference, seed=1)
+        rows.append(
+            {
+                "sigma": sigma,
+                "rounds": fit.rounds,
+                "genes": fit.n_selected,
+                "genes_differ": fit.genes_differ,
+                "max_abs_diff": fit.max_abs_diff,
+            }
+        )
+        print(
+            f"sigma={sigma:<7g} genes={fit.n_selected} "
+            f"differ={fit.genes_differ} diff={fit.max_abs_diff:.3g}"
+        )
 
     minutes = (time.monotonic() - started) / 60.0
     OUT.write_text(
@@ -59,6 +54,11 @@ def main() -> None:
                     f"docs/_recorded/record_dp_sweep.py, {date.today().isoformat()}"
                 ),
                 "wall_clock_minutes": round(minutes, 1),
+                "reference": {
+                    "rounds": reference.rounds,
+                    "step": reference.step,
+                    "genes": reference.n_selected,
+                },
                 "rows": rows,
             },
             indent=2,

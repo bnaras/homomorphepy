@@ -29,10 +29,10 @@ from homomorphepy.fixtures import (
     FixtureError,
     Tolerance,
     fixture_dir,
-    load_dlbcl,
-    load_dlbcl_gex,
     load_golden,
     load_json,
+    load_otta,
+    load_otta_gex,
     manifest,
     site_order,
     verify_all,
@@ -44,7 +44,7 @@ from homomorphepy.params import (
     PublicParams,
 )
 
-__version__ = "1.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "make_worker",
@@ -74,10 +74,10 @@ __all__ = [
     "fhe_context",
     "fixture_dir",
     "have_backend",
-    "load_dlbcl",
-    "load_dlbcl_gex",
     "load_golden",
     "load_json",
+    "load_otta",
+    "load_otta_gex",
     "manifest",
     "packed_codec",
     "set_thread_env",

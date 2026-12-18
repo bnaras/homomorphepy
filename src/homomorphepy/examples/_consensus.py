@@ -1,7 +1,7 @@
-"""Consensus ADMM machinery shared by the DP and Cox-lasso examples.
+"""Consensus ADMM machinery shared by the DP and Cox elastic net examples.
 
 Private: :mod:`.dp` uses all of it for L2-regularized logistic
-regression under output DP, and :mod:`.cox_lasso` uses :data:`SOLVER`.
+regression under output DP, and :mod:`.cox_enet` uses :data:`SOLVER`.
 
 With ``N`` sites and a shared coefficient ``x``, the global problem
 

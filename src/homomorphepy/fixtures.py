@@ -1,20 +1,20 @@
-"""Loading of the shipped datasets.
+"""Loading of the measured data.
 
-The examples built on measured data -- the Rosenwald DLBCL cohort and
-its expression matrix -- read it from here, so every run computes on
-the same bytes. Simulated examples do not use this module at all; they
-draw their own data.
+The examples built on measured data -- the ovarian cancer cohort of
+Millstein et al. (2020) and its expression matrix -- read it from here,
+so every run computes on the same values. Simulated examples do not use
+this module at all; they draw their own data.
 
-The expression matrix ships as raw float64 rather than text. At 15
-significant digits a CSV round-trip drops bits that matter: the
-screening step in :mod:`~homomorphepy.examples.cox_lasso` ranks 6416
-probes and keeps 100, and probes nearly tied at that boundary can swap
-under a one-ulp perturbation.
+The clinical table ships with the package. The expression matrix is
+about 15 MB and does not: on first use :func:`load_otta_gex` downloads
+the series matrix file of the public deposit (NCBI GEO, series
+GSE132342), reads the matrix from it, and keeps a copy.
 
 Everything in this module asserts rather than infers. The manifest
-declares each column's dtype and each factor's category order, and the
-loaders apply those declarations; nothing is left to pandas' type
-inference or to alphabetical sorting.
+declares each column's dtype, each factor's category order, and the
+SHA-256 checksum of the expression matrix, and the loaders apply those
+declarations; nothing is left to pandas' type inference or to
+alphabetical sorting.
 
 Also here: :func:`load_golden` and :func:`load_json`, which back the
 project's own parity checks in ``tests/``. They are not needed to use
@@ -26,6 +26,12 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import logging
+import os
+import shutil
+import sys
+import tempfile
+import urllib.request
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -39,12 +45,21 @@ __all__ = [
     "fixture_dir",
     "manifest",
     "load_json",
-    "load_dlbcl",
-    "load_dlbcl_gex",
+    "load_otta",
+    "load_otta_gex",
+    "site_order",
     "load_golden",
     "verify_all",
     "Tolerance",
 ]
+
+_log = logging.getLogger(__name__)
+
+# The series matrix file of the deposit.
+_OTTA_GEO_URL = (
+    "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE132nnn/"
+    "GSE132342/matrix/GSE132342_series_matrix.txt.gz"
+)
 
 
 class FixtureError(RuntimeError):
@@ -142,9 +157,16 @@ def _apply_dtypes(raw: pd.DataFrame, dtypes: dict[str, Any]) -> pd.DataFrame:
     return out
 
 
-def load_dlbcl() -> pd.DataFrame:
-    """The DLBCL clinical table, with dtypes and site order forced."""
-    name = "dlbcl_clinical.csv"
+def load_otta() -> pd.DataFrame:
+    """The ovarian cancer clinical table, with dtypes and site order forced.
+
+    One row per patient: ``ID``, the contributing study ``site``,
+    overall survival ``time`` in days with ``status`` (1 = death), and
+    ``age``, ``stage``, ``tissue`` and ``signature`` as deposited. The
+    rows are in the order of the expression matrix of
+    :func:`load_otta_gex`.
+    """
+    name = "otta_clinical.csv"
     e = _entry(name)
     raw_bytes = _checked_bytes(name)
     from io import BytesIO
@@ -155,7 +177,7 @@ def load_dlbcl() -> pd.DataFrame:
     if df.shape != (e["nrow"], e["ncol"]):
         raise FixtureError(f"expected shape {(e['nrow'], e['ncol'])}, got {df.shape}")
 
-    observed = {c: int((df["Subgroup"] == c).sum()) for c in site_order()}
+    observed = {c: int((df[e["site_column"]] == c).sum()) for c in site_order()}
     declared = {k: int(v) for k, v in e["site_sizes"].items()}
     if observed != declared:
         raise FixtureError(f"site sizes {observed} != declared {declared}")
@@ -164,39 +186,165 @@ def load_dlbcl() -> pd.DataFrame:
 
 def site_order() -> list[str]:
     """Canonical site order: index 0 is the lead decryptor."""
-    return list(_entry("dlbcl_clinical.csv")["site_order"])
+    return list(_entry("otta_clinical.csv")["site_order"])
 
 
-def load_dlbcl_gex() -> tuple[np.ndarray, list[str], list[str]]:
+def _default_cache_dir() -> Path:
+    """Where the expression matrix is kept once it is built."""
+    env = os.environ.get("HOMOMORPHEPY_CACHE")
+    if env:
+        return Path(env)
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches"
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(base) / "homomorphepy"
+
+
+def _matrix_sha256(gex: np.ndarray, rows: list[str], cols: list[str]) -> str:
+    """SHA-256 of a matrix: its values and its row and column names.
+
+    The values enter column by column as little-endian float64, followed
+    by the row names, an empty line, and the column names.
+    """
+    h = hashlib.sha256()
+    h.update(np.asarray(gex, dtype="<f8").tobytes(order="F"))
+    h.update("\n".join([*rows, "", *cols]).encode())
+    return h.hexdigest()
+
+
+def _read_otta_geo(path: str | Path) -> tuple[np.ndarray, list[str], list[str]]:
+    """Read the expression table of a series matrix file of GSE132342.
+
+    The table has one line per gene and one column per sample. Nothing
+    is filtered and no value is altered. Returns the matrix with
+    patients in rows and genes in columns, and its row and column names.
+    """
+
+    def fields(line: str) -> list[str]:
+        return [f.strip('"') for f in line.rstrip("\r\n").split("\t")]
+
+    genes: list[str] = []
+    values: list[list[float]] = []
+    try:
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("!series_matrix_table_begin"):
+                    break
+            else:
+                raise ValueError("no expression table in the file")
+            ids = fields(next(fh))[1:]
+            for line in fh:
+                if line.startswith("!series_matrix_table_end"):
+                    break
+                f = fields(line)
+                genes.append(f[0])
+                values.append([float(v) for v in f[1:]])
+            else:
+                raise ValueError("the expression table has no end")
+        gex = np.ascontiguousarray(np.array(values, dtype="<f8").T)
+        if gex.shape != (len(ids), len(genes)) or not np.isfinite(gex).all():
+            raise ValueError("the expression table is not a full numeric table")
+        if len(set(ids)) != len(ids) or len(set(genes)) != len(genes):
+            raise ValueError("duplicated sample or gene names")
+    except (OSError, EOFError, StopIteration, ValueError, IndexError) as err:
+        raise FixtureError(
+            "The file does not have the layout of the series matrix file of "
+            f"GEO series GSE132342 ({err})."
+        ) from err
+    return gex, ids, genes
+
+
+def _read_cached_gex(path: Path) -> tuple[np.ndarray, list[str], list[str]] | None:
+    """The cached matrix, or None when there is none that can be read."""
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            return z["gex"], z["rows"].tolist(), z["cols"].tolist()
+    except (OSError, KeyError, ValueError, EOFError):
+        return None
+
+
+def load_otta_gex(
+    cache_dir: str | Path | None = None, file: str | Path | None = None
+) -> tuple[np.ndarray, list[str], list[str]]:
     """The expression matrix as float64, with its row and column names.
 
-    Stored as gzipped raw little-endian float64 rather than CSV: the
-    Cox-lasso screen ranks 6416 probes and keeps the top 100, and
-    near-ties at that boundary flip under a one-ulp perturbation, which
-    text formatting would introduce.
+    Rows are the 3769 patients, in the order of :func:`load_otta`;
+    columns are the 513 genes. Values are on the log2 scale, as
+    deposited. The matrix is about 15 MB and is not part of the
+    installed package: on first use this function downloads the series
+    matrix file of the public deposit (NCBI GEO, series GSE132342),
+    reads the matrix from it, keeps a copy in ``cache_dir``, and returns
+    it. No sample or gene is dropped, and no value is altered.
+
+    Parameters
+    ----------
+    cache_dir
+        Directory that holds the matrix once it is built. The default
+        is the environment variable ``HOMOMORPHEPY_CACHE`` if it is set,
+        and the user's cache directory otherwise, so the download
+        happens once.
+    file
+        Path of a copy of the deposit's series matrix file,
+        ``GSE132342_series_matrix.txt.gz``, to read in place of the
+        download.
+
+    A SHA-256 checksum of the values and the row and column names is
+    verified on every use. If the matrix read from the file is not the
+    one the reference results of the package were computed on,
+    :class:`FixtureError` is raised and nothing is kept.
     """
-    name = "dlbcl_gex.f64.gz"
-    e = _entry(name)
-    blob = gzip.decompress(_checked_bytes(name))
+    try:
+        e = manifest()["otta_gex"]
+    except KeyError:
+        raise FixtureError("the manifest does not declare otta_gex") from None
+    expected = e["sha256"]
 
-    if "sha256_content" in e:
-        got = hashlib.sha256(blob).hexdigest()
-        if got != e["sha256_content"]:
-            raise FixtureError(
-                f"{name}: uncompressed content digest mismatch "
-                f"(expected {e['sha256_content'][:12]}..., got {got[:12]}...)"
-            )
+    d = Path(cache_dir) if cache_dir is not None else _default_cache_dir()
+    path = d / "otta_gex.npz"
+    cached = _read_cached_gex(path)
+    if cached is not None and _matrix_sha256(*cached) == expected:
+        return cached
 
-    nrow, ncol = e["shape"]
-    gex = np.frombuffer(blob, dtype="<f8").reshape(nrow, ncol)
+    with tempfile.TemporaryDirectory() as tmp:
+        if file is None:
+            file = Path(tmp) / "GSE132342_series_matrix.txt.gz"
+            _log.info("Downloading the series matrix file of GEO series GSE132342.")
+            try:
+                with (
+                    urllib.request.urlopen(_OTTA_GEO_URL, timeout=300) as r,
+                    open(file, "wb") as out,
+                ):
+                    shutil.copyfileobj(r, out)
+            except OSError as err:
+                raise FixtureError(
+                    "Could not download the series matrix file of GEO series "
+                    f"GSE132342 from {_OTTA_GEO_URL} ({err}). With a copy of "
+                    "the file on disk, pass its path as `file`."
+                ) from err
+        elif not Path(file).exists():
+            raise FixtureError(f"`file` does not exist: {file}")
+        gex, rows, cols = _read_otta_geo(file)
 
-    d = Path(manifest()["_dir"])
-    rows = (d / e["rownames_file"]).read_text().split()
-    cols = (d / e["colnames_file"]).read_text().split()
-    if len(rows) != nrow or len(cols) != ncol:
+    if _matrix_sha256(gex, rows, cols) != expected:
         raise FixtureError(
-            f"dimnames {len(rows)}x{len(cols)} disagree with shape {nrow}x{ncol}"
+            "The expression matrix read from the file is not the one this "
+            "version of the package expects: the SHA-256 checksum of its "
+            f"values and names does not match. Nothing was kept in {d}."
         )
+
+    # A cache that cannot be written is not an error; the next call
+    # builds the matrix again.
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=d, suffix=".tmp")
+        with os.fdopen(fd, "wb") as out:
+            np.savez(out, gex=gex, rows=np.array(rows), cols=np.array(cols))
+        os.replace(tmp_path, path)
+    except OSError:
+        pass
     return gex, rows, cols
 
 
@@ -229,7 +377,7 @@ class Tolerance:
         return float(diff) <= self.value
 
 
-def load_golden(name: str = "cvxr_consensus_golden") -> dict[str, Any]:
+def load_golden(name: str) -> dict[str, Any]:
     """A golden-output fixture, with its tolerances parsed."""
     g = load_json(name)
     g["tolerances"] = {

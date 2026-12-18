@@ -979,7 +979,7 @@ plt.show()
 ## Related work
 
 On the [Cox threshold](cox-threshold.qmd) and
-[Cox-lasso](cox-lasso.qmd) pages the aggregator sums the sites'
+[Cox elastic net](cox-enet.qmd) pages the aggregator sums the sites'
 encrypted contributions. Here an encrypted query goes to every site,
 each site scores it, and the aggregator threshold-decrypts the
 scores. The actor functions (`make_threshold_master`, `make_worker`,

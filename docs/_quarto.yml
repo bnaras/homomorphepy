@@ -26,7 +26,8 @@ website:
           - mle.qmd
           - cox.qmd
           - cox-threshold.qmd
-          - cox-lasso.qmd
+          - cox-cv.qmd
+          - cox-enet.qmd
           - text: "---"
           - secure-inference.qmd
           - encrypted-regression.qmd

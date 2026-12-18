@@ -1,35 +1,45 @@
-"""Distributed Cox regression through an encrypted channel.
+"""A stratified Cox elastic net across sites, through an encrypted channel.
 
-Both trust models live here because the whole point is that the
-optimizer-facing code is *identical*: only the master class changes,
-from a single-decrypter CKKS master to an n-of-n threshold one.
-:func:`run` takes ``backend`` and the rest of the protocol is
-untouched.
+The setting is the ovarian cancer cohort of Millstein et al. (2020):
+women with high-grade serous ovarian cancer from the contributing
+studies of a consortium, with overall survival and the expression of
+513 genes. Each contributing study is a site. The model is a Cox model
+with one baseline hazard per site and the elastic net penalty on the
+genes.
 
-The setting is the Rosenwald DLBCL cohort, with each molecular
-subgroup -- GCB, ABC and Type III -- treated as a site. The three sites
-differ in size; the protocol does not require equal sizes.
+The partial likelihood deviance of that model is a sum over the sites,
+and so is its gradient. A site answers two kinds of query on its own
+rows and never shares them:
 
-Each site computes its own Cox partial log-likelihood at the current
-coefficient vector and never shares patient rows. The site-level
-function is ``PHReg(ties='efron').loglike(beta)``, checked against an
-independent implementation of the stratified partial likelihood in
-``tests/test_cox_loglik.py`` before this module was written.
+``moments``
+    its number of patients and, per gene, the sum and the sum of
+    squares. The totals give the pooled standard deviations, on which
+    the penalty is defined.
+``deviance``
+    its deviance at a coefficient vector, followed by the gradient.
+    Both come from :class:`coxdev.CoxDeviance`, with Breslow's treatment
+    of ties.
 
-``ties='efron'`` is not optional: ``PHReg`` defaults to Breslow, and on
-this cohort the two conventions differ by up to 3.56 in pooled
-log-likelihood -- a silent wrong answer rather than an error.
+The aggregator runs an accelerated proximal gradient loop,
+:func:`enet_fit`, on the totals. The loop takes the function that forms
+a total as its argument, so the same loop runs on all records in one
+place, on the sites' replies added in the clear, and on the sites'
+replies added under encryption.
+
+Both trust models live here because the loop and the site function are
+identical between them: only the master changes, from a single key
+holder to n-of-n threshold keys. :func:`run` takes ``backend``.
 """
 
 from __future__ import annotations
 
-import math
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
-from scipy.optimize import minimize
-from statsmodels.duration.hazard_regression import PHReg
+from coxdev import CoxDeviance
 
 from homomorphepy.actors import (
     Master,
@@ -38,173 +48,294 @@ from homomorphepy.actors import (
     make_worker,
 )
 from homomorphepy.context import Context, fhe_context
-from homomorphepy.fixtures import load_dlbcl, site_order
+from homomorphepy.fixtures import load_golden, load_otta, load_otta_gex, site_order
 
-__all__ = ["COVARIATES", "FTOL", "CoxResult", "fd_hessian", "local_cox_nll", "run"]
+__all__ = [
+    "ALPHA",
+    "CKKS_PARAMS",
+    "MAX_ROUNDS",
+    "TOL",
+    "CoxResult",
+    "EnetFit",
+    "all_records",
+    "enet_fit",
+    "local_summary",
+    "penalty_weight",
+    "reference",
+    "run",
+    "site_data",
+    "soft",
+]
 
-COVARIATES = ["GCB_sig", "LN_sig", "Prolif_sig", "BMP6", "MHC2_sig"]
+# The mixing weight of the elastic net: half lasso, half ridge.
+ALPHA = 0.5
 
-# CKKS represents the summed stratified Cox nLL on this cohort at the
-# default scaling parameters; scaling_mod_size is raised from 50 to 59
-# for extra precision, and first_mod_size = 60, the library default, is
-# set explicitly. The cox page prints the nLL at beta = 0 and at the MLE.
-CKKS_PARAMS = dict(
-    multiplicative_depth=1, scaling_mod_size=59, first_mod_size=60, batch_size=8
+# The loop stops when the optimality residual falls below TOL.
+TOL = 1e-9
+MAX_ROUNDS = 20000
+
+# One level of multiplicative depth suffices: the encrypted replies are
+# only added. scaling_mod_size is raised from 50 to 59 for precision,
+# and first_mod_size = 60, the library default, is set explicitly. A
+# moments reply has 2p + 1 = 1027 numbers, so the batch size is 2048.
+CKKS_PARAMS: dict[str, Any] = dict(
+    multiplicative_depth=1, scaling_mod_size=59, first_mod_size=60, batch_size=2048
 )
 
-# No finite-difference step is set. Sweeping 1e-3 / 1e-5 / scipy's
-# default changed neither the evaluation count nor the result by a
-# single digit -- L-BFGS-B's path is insensitive to it on this problem.
-# Carrying a constant that demonstrably does nothing would just be one
-# more thing to explain. (Separately measured: the encrypted objective
-# is accurate to ~1e-13, so the step could be shrunk freely if it ever
-# did matter -- the CKKS noise floor is not the binding constraint
-# here. With the Gaussian noise of :mod:`.dp` added, it is.)
-
-# The convergence criterion, and why it is L-BFGS-B rather than BFGS.
-#
-# `BFGS` tests the GRADIENT NORM (gtol): stop when the gradient is
-# small. That threshold is not scale-free -- what counts as a small
-# gradient depends on the objective's magnitude, so a value tuned on
-# this cohort (nLL ~ 5e2) would silently need re-deriving for another
-# dataset, and one chosen too small sits BELOW the attainable floor set
-# by finite-difference truncation error and reports success=False
-# forever. Measured here: gtol = 1e-6 failed that way on the CLEARTEXT
-# objective too, so the failure was never about encryption.
-#
-# `L-BFGS-B`'s ftol is a RELATIVE FUNCTION-VALUE test,
-#     (f_k - f_{k+1}) / max(|f_k|, |f_{k+1}|, 1) <= ftol,
-# which carries no dependence on the objective's scale. That is the
-# reason for the choice: it transfers to another cohort unchanged.
-#
-# Swept against the centralized fit on this cohort:
-#
-#     ftol            max|b - b_centralized|   in SE units   evals
-#     1e-7                    1.32e-04            1.1e-03      54
-#     2.2e-9 (scipy default)  1.29e-05            1.1e-04      60
-#     1e-9                    1.77e-07            1.7e-06      66
-#     1e-12                   1.90e-07            1.3e-06      72
-#
-# 1e-9 reaches the accuracy floor: 1e-12 buys nothing, which says the
-# limit is the finite-difference gradient rather than the tolerance.
-FTOL = 1e-9
-
-PENALTY = 1e12
+Total = Callable[[dict[str, Any]], Any]
 
 
-def _site_frames() -> dict[str, dict[str, np.ndarray]]:
-    """Split the cohort by subgroup, in the protocol's site order."""
-    df = load_dlbcl()
+def reference() -> dict[str, Any]:
+    """The reference fit shipped with the package.
+
+    A fit of the same model on all records by coordinate descent, run
+    to a tight tolerance, with the penalty weight it was fitted at.
+    """
+    return load_golden("cox_enet_reference")
+
+
+def penalty_weight() -> float:
+    """The penalty weight of the fits, chosen by cross-validation.
+
+    :mod:`~homomorphepy.examples.cox_cv` chooses it across the sites.
+    """
+    return float(reference()["lambda"])
+
+
+def site_data() -> dict[str, dict[str, Any]]:
+    """Each site's rows, in the protocol's site order.
+
+    A site holds its expression matrix ``x`` and a
+    :class:`coxdev.CoxDeviance` built from its own survival times.
+    """
+    df = load_otta()
+    gex, rows, _ = load_otta_gex()
+    if list(df["ID"]) != rows:
+        raise ValueError("clinical rows and expression rows are not aligned")
     out = {}
     for name in site_order():
-        m = (df["Subgroup"] == name).to_numpy()
+        m = (df["site"] == name).to_numpy()
         out[name] = {
-            "time": df["time"].to_numpy(dtype=float)[m],
-            "status": df["status"].to_numpy(dtype=int)[m],
-            "X": np.column_stack([df[c].to_numpy(dtype=float)[m] for c in COVARIATES]),
+            "x": gex[m],
+            "cox": CoxDeviance(
+                event=df["time"].to_numpy(dtype=float)[m],
+                status=df["status"].to_numpy(dtype=int)[m],
+                tie_breaking="breslow",
+            ),
         }
     return out
 
 
-def local_cox_nll(data: dict[str, np.ndarray], beta: Any) -> float:
-    """One site's negative Cox partial log-likelihood at ``beta``.
+def all_records() -> dict[str, Any]:
+    """All records in one place, with the site as the stratum.
 
-    Plain statistical code that never touches an encrypted value. Returns
-    NaN when the local computation fails, which the master propagates
-    as a non-evaluable parameter.
+    The same shape as one site's data, so :func:`local_summary` applies
+    to it unchanged.
     """
-    b = np.asarray(beta, dtype=float).ravel()
-    try:
-        model = PHReg(data["time"], data["X"], status=data["status"], ties="efron")
-        return float(-model.loglike(b))
-    except Exception:
-        return math.nan
+    df = load_otta()
+    gex, _, _ = load_otta_gex()
+    return {
+        "x": gex,
+        "cox": CoxDeviance(
+            event=df["time"].to_numpy(dtype=float),
+            status=df["status"].to_numpy(dtype=int),
+            strata=df["site"].cat.codes.to_numpy(),
+            tie_breaking="breslow",
+        ),
+    }
 
 
-HESSIAN_STEP = 1e-3
+def local_summary(data: dict[str, Any], query: dict[str, Any]) -> np.ndarray:
+    """One site's reply to a query, computed on its own rows."""
+    x = data["x"]
+    if query["kind"] == "moments":
+        return np.concatenate(([x.shape[0]], x.sum(axis=0), (x**2).sum(axis=0)))
+    if query["kind"] == "deviance":
+        at = data["cox"](x @ np.asarray(query["beta"], dtype=float))
+        return np.concatenate(([at.deviance], x.T @ at.gradient))
+    raise ValueError(f"unknown query kind {query['kind']!r}")
 
 
-def fd_hessian(f, x: np.ndarray, h: float = HESSIAN_STEP) -> np.ndarray:
-    """Central-difference Hessian of ``f`` at ``x``.
+def soft(u: np.ndarray, t: float, lam: float, alpha: float) -> np.ndarray:
+    """The proximal map of ``t`` times the elastic net penalty."""
+    return (
+        np.sign(u)
+        * np.maximum(np.abs(u) - t * lam * alpha, 0.0)
+        / (1.0 + t * lam * (1.0 - alpha))
+    )
 
-    For a fit through the encrypted channel, every evaluation here is a
-    protocol round, as it is for the optimizer.
+
+@dataclass
+class EnetFit:
+    """What :func:`enet_fit` returns.
+
+    ``beta`` is on the scale of the data and ``gamma`` on the
+    standardized scale. ``rounds`` counts the totals of deviance
+    replies. ``gamma``, ``step`` and ``moments`` let a later call start
+    from this fit.
     """
-    x = np.asarray(x, dtype=float)
-    p = x.size
-    e = np.eye(p) * h
-    f0 = f(x)
-    H = np.empty((p, p))
-    for i in range(p):
-        H[i, i] = (f(x + e[i]) - 2 * f0 + f(x - e[i])) / h**2
-        for j in range(i):
-            H[i, j] = H[j, i] = (
-                f(x + e[i] + e[j])
-                - f(x + e[i] - e[j])
-                - f(x - e[i] + e[j])
-                + f(x - e[i] - e[j])
-            ) / (4 * h**2)
-    return H
+
+    beta: np.ndarray
+    rounds: int
+    residual: float
+    gamma: np.ndarray
+    step: float
+    moments: np.ndarray
+
+    @property
+    def n_selected(self) -> int:
+        return int(np.count_nonzero(self.beta))
+
+
+def enet_fit(
+    total: Total,
+    lam: float,
+    alpha: float,
+    start: EnetFit | None = None,
+    tol: float = TOL,
+    max_rounds: int = MAX_ROUNDS,
+) -> EnetFit:
+    """Fit the elastic net by accelerated proximal gradient.
+
+    ``total`` takes a query and returns the total of the sites' replies
+    to it. Nothing else about the data reaches this function.
+
+    The objective is ``deviance / (2 n)`` plus ``lam`` times the
+    elastic net penalty, on genes scaled by their pooled standard
+    deviations. The step size is found by backtracking, the momentum is
+    restarted whenever it points uphill, and the loop stops when the
+    optimality residual is below ``tol``.
+    """
+    if start is None:
+        m = np.asarray(total({"kind": "moments"}), dtype=float)
+    else:
+        m = start.moments
+    p = (len(m) - 1) // 2
+    n = m[0]
+    sigma = np.sqrt(m[p + 1 :] / n - (m[1 : p + 1] / n) ** 2)
+    rounds = 0
+
+    def evaluate(gamma: np.ndarray) -> tuple[float, np.ndarray]:
+        nonlocal rounds
+        rounds += 1
+        tot = np.asarray(
+            total({"kind": "deviance", "beta": gamma / sigma}), dtype=float
+        )
+        return tot[0] / (2 * n), tot[1:] / (2 * n * sigma)
+
+    x = np.zeros(p) if start is None else start.gamma.copy()
+    t = 1.0 if start is None else start.step
+    v = x.copy()
+    f_v, g_v = evaluate(v)
+    theta = 1.0
+    residual = np.inf
+    while rounds < max_rounds:
+        while True:  # backtracking on the step size
+            x_new = soft(v - t * g_v, t, lam, alpha)
+            f_new, g_new = evaluate(x_new)
+            d = x_new - v
+            if f_new <= f_v + g_v @ d + d @ d / (2 * t) + 1e-14 * abs(f_v):
+                break
+            t /= 2
+        residual = float(np.max(np.abs(x_new - soft(x_new - g_new, 1.0, lam, alpha))))
+        if residual < tol:
+            x = x_new
+            break
+        if (v - x_new) @ (x_new - x) > 0:  # restart
+            theta = 1.0
+            x = x_new
+            v = x_new
+            f_v, g_v = f_new, g_new
+        else:  # accelerate
+            theta_new = (1 + np.sqrt(1 + 4 * theta**2)) / 2
+            v = x_new + ((theta - 1) / theta_new) * (x_new - x)
+            x = x_new
+            theta = theta_new
+            f_v, g_v = evaluate(v)
+    return EnetFit(
+        beta=x / sigma, rounds=rounds, residual=residual, gamma=x, step=t, moments=m
+    )
 
 
 @dataclass
 class CoxResult:
+    """The fits of :func:`run`, with what each is compared against."""
+
     backend: str
-    coefficients: dict[str, float]
-    std_errors: dict[str, float]
-    cleartext: dict[str, float]
-    centralized: dict[str, float]
-    max_abs_difference: float
-    max_abs_vs_centralized: float
-    loglik_encrypted: float
-    loglik_centralized: float
-    objective_at_fit: float
-    n_objective_calls: int
-    converged: bool
+    alpha: float
+    lam: float
+    genes: list[str]
+    fit: EnetFit  # on sums formed under encryption
+    fit_plain: EnetFit  # on sums of the sites' replies in the clear
+    fit_pooled: EnetFit  # on all records in one place
+    beta_reference: np.ndarray  # the reference fit shipped with the package
+    seconds: float
+    keygen_seconds: float
     site_sizes: dict[str, int]
     site_events: dict[str, int]
     master: Master = field(repr=False)
     context: Context = field(repr=False)
 
+    def _gap(self, other: np.ndarray) -> float:
+        return float(np.max(np.abs(self.fit.beta - other)))
+
+    @property
+    def max_abs_vs_plain(self) -> float:
+        return self._gap(self.fit_plain.beta)
+
+    @property
+    def max_abs_vs_pooled(self) -> float:
+        return self._gap(self.fit_pooled.beta)
+
+    @property
+    def max_abs_vs_reference(self) -> float:
+        return self._gap(self.beta_reference)
+
+    @property
+    def same_genes_as_reference(self) -> bool:
+        return bool(np.array_equal(self.fit.beta != 0, self.beta_reference != 0))
+
     def table(self) -> list[dict[str, Any]]:
-        """The encrypted fit against the same objective fit in the clear.
+        """One row per fit: rounds, genes selected, distance from the others."""
+        rows = []
+        for label, f in [
+            ("all records in one place", self.fit_pooled),
+            ("sites' replies added in the clear", self.fit_plain),
+            (f"sites' replies added under encryption ({self.backend})", self.fit),
+        ]:
+            rows.append(
+                {
+                    "sums formed": label,
+                    "rounds": f.rounds,
+                    "genes": f.n_selected,
+                    "same genes as reference": bool(
+                        np.array_equal(f.beta != 0, self.beta_reference != 0)
+                    ),
+                    "vs all records": float(
+                        np.max(np.abs(f.beta - self.fit_pooled.beta))
+                    ),
+                    "vs reference": float(np.max(np.abs(f.beta - self.beta_reference))),
+                }
+            )
+        return rows
 
-        Row per coefficient. Both fits use the same optimizer, start and
-        tolerance; only the aggregation differs.
-        """
-        return [
-            {
-                "coefficient": name,
-                "encrypted": self.coefficients[name],
-                "cleartext": self.cleartext[name],
-                "abs_diff": abs(self.coefficients[name] - self.cleartext[name]),
-            }
-            for name in COVARIATES
-        ]
 
+def run(backend: Literal["ckks", "threshold"] = "threshold") -> CoxResult:
+    """Fit the Cox elastic net across the sites through encryption.
 
-def run(
-    backend: Literal["ckks", "threshold"] = "threshold",
-    start: list[float] | None = None,
-) -> CoxResult:
-    """Fit the stratified Cox model across sites through encryption.
-
-    ``backend='ckks'`` uses a single-decrypter master; ``'threshold'``
-    uses n-of-n threshold keys where no party can decrypt alone.
-    Everything after the master is constructed is identical between
-    the two.
+    ``backend='ckks'`` uses a master that holds the one key;
+    ``'threshold'`` uses n-of-n threshold keys, where each site holds a
+    share and no party can decrypt alone. Everything after the master
+    is constructed is identical between the two.
     """
-    sites = _site_frames()
+    sites = site_data()
     names = list(sites)
+    lam = penalty_weight()
+    p = next(iter(sites.values()))["x"].shape[1]
 
     ctx = fhe_context("CKKS", **CKKS_PARAMS)
-
-    # The same worker construction serves both protocols: what makes a
-    # site a threshold party is having run a key-generation round, not
-    # being of a different type. Only the wiring differs — a
-    # CKKSMaster is built first and takes workers, while the joint key
-    # cannot exist before the sites do.
-    workers = [make_worker(n, sites[n], local_cox_nll) for n in names]
+    workers = [make_worker(n, sites[n], local_summary) for n in names]
+    started = time.perf_counter()
     if backend == "ckks":
         master: Master = make_ckks_master("Master", ctx, ctx.KeyGen())
         master.set_workers(workers)
@@ -212,66 +343,41 @@ def run(
         master = make_threshold_master("Aggregator", ctx, workers)
     else:
         raise ValueError(f"unknown backend {backend!r}; use 'ckks' or 'threshold'")
+    keygen_seconds = time.perf_counter() - started
 
-    calls = {"n": 0}
+    def encrypted_total(query):
+        length = 2 * p + 1 if query["kind"] == "moments" else p + 1
+        return master.aggregate(query, length=length)
 
-    def encrypted_nll(beta):
-        calls["n"] += 1
-        value = master.aggregate(np.asarray(beta, dtype=float))
-        return PENALTY if (value is None or math.isnan(value)) else float(value)
+    started = time.perf_counter()
+    fit = enet_fit(encrypted_total, lam, ALPHA)
+    seconds = time.perf_counter() - started
 
-    x0 = np.zeros(len(COVARIATES)) if start is None else np.asarray(start)
-    fit = minimize(encrypted_nll, x0=x0, method="L-BFGS-B", options={"ftol": FTOL})
-    beta_hat = np.asarray(fit.x, dtype=float)
-    n_calls = calls["n"]
+    # The same loop with the encrypted sum replaced by an ordinary one,
+    # and then on all records in one place.
+    def plain_total(query):
+        return sum(local_summary(sites[n], query) for n in names)
 
-    # Standard errors from the Hessian of the encrypted objective at the
-    # fit, each evaluation another protocol round.
-    se = np.sqrt(np.diag(np.linalg.inv(fd_hessian(encrypted_nll, beta_hat))))
+    pooled = all_records()
 
-    # The same objective, the same optimizer, start and tolerance, with
-    # the encrypted aggregation replaced by an ordinary sum. The
-    # difference from the encrypted fit is what encryption changed.
-    def cleartext_nll(beta):
-        value = sum(local_cox_nll(sites[n], beta) for n in names)
-        return PENALTY if math.isnan(value) else float(value)
+    def pooled_total(query):
+        return local_summary(pooled, query)
 
-    plain = minimize(cleartext_nll, x0=x0, method="L-BFGS-B", options={"ftol": FTOL})
-    beta_plain = np.asarray(plain.x, dtype=float)
-
-    # Centralized reference: one stratified fit on the pooled cohort by
-    # a different algorithm (Newton, in statsmodels).
-    df = load_dlbcl()
-    strata = df["Subgroup"].cat.codes.to_numpy()
-    centralized = PHReg(
-        df["time"].to_numpy(dtype=float),
-        np.column_stack([df[c].to_numpy(dtype=float) for c in COVARIATES]),
-        status=df["status"].to_numpy(dtype=int),
-        strata=strata,
-        ties="efron",
-    ).fit()
-    beta_ref = np.asarray(centralized.params, dtype=float)
-
-    # Cleartext log-likelihood at the encrypted fit, for a like-for-like
-    # comparison with the centralized model's own maximum.
-    ll_enc = -sum(local_cox_nll(sites[n], beta_hat) for n in names)
-    ll_ref = -sum(local_cox_nll(sites[n], beta_ref) for n in names)
-
+    df = load_otta()
+    _, _, genes = load_otta_gex()
     return CoxResult(
         backend=backend,
-        coefficients=dict(zip(COVARIATES, beta_hat.tolist(), strict=True)),
-        std_errors=dict(zip(COVARIATES, se.tolist(), strict=True)),
-        cleartext=dict(zip(COVARIATES, beta_plain.tolist(), strict=True)),
-        centralized=dict(zip(COVARIATES, beta_ref.tolist(), strict=True)),
-        max_abs_difference=float(np.max(np.abs(beta_hat - beta_plain))),
-        max_abs_vs_centralized=float(np.max(np.abs(beta_hat - beta_ref))),
-        loglik_encrypted=float(ll_enc),
-        loglik_centralized=float(ll_ref),
-        objective_at_fit=float(fit.fun),
-        n_objective_calls=n_calls,
-        converged=bool(fit.success),
-        site_sizes={n: int(len(sites[n]["time"])) for n in names},
-        site_events={n: int(sites[n]["status"].sum()) for n in names},
+        alpha=ALPHA,
+        lam=lam,
+        genes=genes,
+        fit=fit,
+        fit_plain=enet_fit(plain_total, lam, ALPHA),
+        fit_pooled=enet_fit(pooled_total, lam, ALPHA),
+        beta_reference=np.asarray(reference()["beta_reference"], dtype=float),
+        seconds=seconds,
+        keygen_seconds=keygen_seconds,
+        site_sizes={n: int((df["site"] == n).sum()) for n in names},
+        site_events={n: int(df.loc[df["site"] == n, "status"].sum()) for n in names},
         master=master,
         context=ctx,
     )
@@ -281,17 +387,14 @@ if __name__ == "__main__":  # pragma: no cover
     for backend in ("ckks", "threshold"):
         r = run(backend)
         print(f"=== {backend} ===")
-        print(f"sites   : {r.site_sizes} (events {r.site_events})")
-        print(f"{'coefficient':<12} {'encrypted':>12} {'cleartext':>13} {'diff':>10}")
+        print(f"sites: {len(r.site_sizes)}, patients: {sum(r.site_sizes.values())}")
         for row in r.table():
             print(
-                f"{row['coefficient']:<12} {row['encrypted']:>12.6f} "
-                f"{row['cleartext']:>13.6f} {row['abs_diff']:>10.2e}"
+                f"{row['sums formed']:<52} rounds {row['rounds']:>5} "
+                f"genes {row['genes']:>4} vs all records "
+                f"{row['vs all records']:.2e} vs reference {row['vs reference']:.2e}"
             )
-        print(f"max |enc - cleartext|  : {r.max_abs_difference:.3e}")
-        print(f"max |enc - centralized|: {r.max_abs_vs_centralized:.3e}")
         print(
-            f"logLik encrypted / centralized: "
-            f"{r.loglik_encrypted:.6f} / {r.loglik_centralized:.6f}"
+            f"encrypted fit: {r.seconds:.0f} s, "
+            f"{r.seconds / r.fit.rounds:.3f} s per round\n"
         )
-        print(f"objective calls: {r.n_objective_calls}, converged={r.converged}\n")

@@ -43,8 +43,9 @@ documentation page that builds the same protocol step by step:
 | `aggregation` | Encrypted counting under a single-decrypter coordinator. Exact under BFV. |
 | `query_count` | The same count under threshold keys, where nobody can decrypt alone. |
 | `mle` | An unmodified optimizer driving an encrypted objective. |
-| `cox` | Stratified Cox regression across three sites, single-decrypter or threshold. |
-| `cox_lasso` | The full pipeline on gene expression: encrypted standardization, screening, and a penalized fit by consensus ADMM. |
+| `cox` | A study-stratified Cox elastic net on gene expression across twenty sites, single-decrypter or threshold. |
+| `cox_cv` | The penalty weight of that fit chosen by cross-validation across the sites. |
+| `cox_enet` | The same model by consensus ADMM: encrypted standardization and an encrypted consensus step around per-site `cvxpy` solves. |
 | `secure_inference` | A lab scoring patients it cannot see — and the attack this does *not* prevent. |
 | `encrypted_regression` | The same with a logistic model: a sigmoid evaluated on encrypted values. |
 | `similarity` | Retrieval across sites whose models disagree, under threshold keys and joint rotation keys. |
@@ -59,22 +60,27 @@ uv run python -m homomorphepy.examples.query_count
 
 ## Data
 
-Simulated examples draw fresh data on each run. The Rosenwald DLBCL
-cohort used by the Cox examples ships with the package; its expression
-matrix is stored as float64 binary rather than text.
+Simulated examples draw fresh data on each run. The Cox examples use
+the ovarian cancer data of Millstein et al. (2020; GEO series
+GSE132342): 3,769 patients from 20 contributing studies, with overall
+survival and the expression of 513 genes. The clinical table ships with
+the package. The expression matrix is about 15 MB and does not: on
+first use `load_otta_gex()` downloads the deposit's series matrix file
+from NCBI GEO, reads the matrix from it, and keeps a copy.
 
 ```python
-from homomorphepy import load_dlbcl, load_dlbcl_gex, site_order
+from homomorphepy import load_otta, load_otta_gex, site_order
 
-df = load_dlbcl()
-gex, rows, cols = load_dlbcl_gex()
-site_order()                         # ['GCB', 'ABC', 'Type III']
+df = load_otta()
+gex, rows, cols = load_otta_gex()
+site_order()                         # ['AOC', 'AOV', 'BRO', ...]
 ```
 
 Column types, category orders, and site order come from a manifest,
-and each file is checked against a SHA-256 digest on load. Sites are
-visited in the stored order, and the first site leads the threshold
-decryption.
+and each shipped file is checked against a SHA-256 digest on load. The
+expression matrix is checked against a SHA-256 checksum of its values
+and names on every use. Sites are visited in the stored order, and the
+first site leads the threshold decryption.
 
 ## Installing the crypto backend
 
@@ -118,15 +124,15 @@ from the page under "Other Formats".
 cd docs && OMP_NUM_THREADS=2 uv run quarto render
 ```
 
-The Cox-lasso consensus ADMM and the Gaussian-noise sweep are
-precomputed by the scripts in `docs/_recorded/`; the pages read their
-JSON output.
+The encrypted Cox fits, the cross-validation, the consensus ADMM and
+the Gaussian-noise sweep are precomputed by the scripts in
+`docs/_recorded/`; the pages read their JSON output.
 
 ## Development
 
 ```
 uv sync                  # dev dependencies
-uv run pytest            # add -m slow for the ADMM pipeline and DP sweeps
+uv run pytest            # add -m slow for the full encrypted fits and sweeps
 uv run ruff check .
 ```
 

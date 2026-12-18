@@ -1,86 +1,87 @@
 {
   "schema_version": 1,
   "generated_by": "homomorpheR/data-raw/export_parity_fixtures.R",
-  "homomorpheR": "1.0",
-  "openfhe_R": "1.5.1.2",
-  "R_version": "4.6.1",
+  "homomorpheR": "1.1",
+  "openfhe_R": "1.6.1",
+  "R_version": "4.6.2",
   "rng": {
     "kind": ["Mersenne-Twister", "Inversion", "Rejection"],
     "note": "R's rpois/rbinom/sample/rnorm have no numpy equivalent; these fixtures are the only way both languages see the same inputs."
   },
   "contracts": {
     "forced_categoricals": "Categorical codings are forced from the manifest, never inferred. Site order is protocol semantics (lead decryptor).",
-    "float_matrices": "Raw little-endian float64 with a sha256 over those bytes; never CSV.",
+    "expression_matrix": "Read from the GEO deposit in each language; verified against the sha256 declared under otta_gex.",
     "integrity": "Every file carries a sha256; verify on load."
+  },
+  "otta_gex": {
+    "shape": [3769, 513],
+    "sha256": "eaf95489fc591901709bd6bc91d110649c29ee0d441abae8f5f50ba4bdf8ccff",
+    "sha256_note": "SHA-256 over the values, column by column as little-endian float64, followed by the row names, an empty line and the column names, joined by newlines.",
+    "source": "Expression table of the series matrix file of GEO series GSE132342, with rows and columns exchanged.",
+    "alignment": "The ID column of otta_clinical.csv must equal the row names, elementwise and in order"
   },
   "files": [
     {
-      "file": "dlbcl_clinical.csv",
+      "file": "otta_clinical.csv",
       "kind": "table",
-      "bytes": 46885,
-      "sha256": "27dfccfe7b3ed6c335393f5ff0521182bbae895fda15a694aadac138eabdb7db",
-      "nrow": 235,
-      "ncol": 12,
-      "columns": ["ID", "Set", "Subgroup", "IPI", "time", "status", "GCB_sig", "LN_sig", "Prolif_sig", "BMP6", "MHC2_sig", "Score"],
+      "bytes": 298454,
+      "sha256": "19643838cc5f23baf5675c8381575095cc78e17f0d068ccdec5dc5dc799a11cc",
+      "nrow": 3769,
+      "ncol": 8,
+      "columns": ["ID", "site", "time", "status", "age", "stage", "tissue", "signature"],
       "csv_note": "All fields are quoted; numerics are 17-significant- digit strings that round-trip float64 exactly. Cast per `dtypes`; do not rely on inference.",
       "dtypes": {
-        "ID": "int64",
-        "Set": "str",
-        "Subgroup": {
+        "ID": "str",
+        "site": {
           "dtype": "category",
-          "categories": ["GCB", "ABC", "Type III"],
-          "ordered": true,
-          "note": "Level order is protocol semantics: sites are visited in this order and categories[[1]] is the lead decryptor."
+          "categories": ["AOC", "AOV", "BRO", "CNI", "DOV", "GER", "HAW", "LAX", "MAY", "NCO", "POC", "POL", "RTR", "SEA", "SRF", "TRI", "UKO", "USC", "VAN", "WMH"],
+          "ordered": true
         },
-        "IPI": "str",
         "time": "float64",
         "status": "int64",
-        "GCB_sig": "float64",
-        "LN_sig": "float64",
-        "Prolif_sig": "float64",
-        "BMP6": "float64",
-        "MHC2_sig": "float64",
-        "Score": "float64"
+        "age": {
+          "dtype": "category",
+          "categories": ["q1", "q2", "q3", "q4"],
+          "ordered": true
+        },
+        "stage": {
+          "dtype": "category",
+          "categories": ["1", "2", "8"],
+          "ordered": true
+        },
+        "tissue": {
+          "dtype": "category",
+          "categories": ["adnexal", "omentum", "other", "peritoneal", "presumed adnexal"],
+          "ordered": true
+        },
+        "signature": "float64"
       },
-      "site_order": ["GCB", "ABC", "Type III"],
+      "site_column": "site",
+      "site_order": ["AOC", "AOV", "BRO", "CNI", "DOV", "GER", "HAW", "LAX", "MAY", "NCO", "POC", "POL", "RTR", "SEA", "SRF", "TRI", "UKO", "USC", "VAN", "WMH"],
+      "site_order_note": "Site order is protocol semantics: sites are visited in this order and the first is the lead decryptor.",
       "site_sizes": {
-        "GCB": 115,
-        "ABC": 71,
-        "Type III": 49
+        "AOC": 572,
+        "AOV": 71,
+        "BRO": 73,
+        "CNI": 65,
+        "DOV": 660,
+        "GER": 11,
+        "HAW": 64,
+        "LAX": 28,
+        "MAY": 365,
+        "NCO": 421,
+        "POC": 77,
+        "POL": 44,
+        "RTR": 82,
+        "SEA": 238,
+        "SRF": 137,
+        "TRI": 143,
+        "UKO": 123,
+        "USC": 43,
+        "VAN": 424,
+        "WMH": 128
       },
-      "provenance": "Rosenwald et al. (2002) LLMPP DLBCL cohort; five zero-follow-up patients excluded following Bayle et al. (2025)."
-    },
-    {
-      "file": "dlbcl_gex.f64.gz",
-      "kind": "matrix_f64",
-      "bytes": 5045134,
-      "sha256": "777a10c34b72761ffa0537b0162189c057f0e153c02902f520084dcf9ef28cfe",
-      "shape": [235, 6416],
-      "order": "C",
-      "dtype": "float64",
-      "endian": "little",
-      "compression": "gzip",
-      "sha256_content": "aa02f035afcc2ed7997cc464bd47e65d65310f5fbc06141dc0b03bb8af5df428",
-      "content_note": "sha256_content is over the UNCOMPRESSED bytes; sha256 is over the .gz file. Verify content.",
-      "rownames_file": "dlbcl_gex_rownames.txt",
-      "colnames_file": "dlbcl_gex_colnames.txt",
-      "alignment": "as.character(dlbcl$ID) must equal the row names, elementwise and in order"
-    },
-    {
-      "file": "dlbcl_gex_rownames.txt",
-      "kind": "lines",
-      "bytes": 865,
-      "sha256": "165fd3a9075399c33549d4848e7653e6d1ccd9c78acd6e6f2850d476b0dd1697",
-      "n": 235,
-      "dtype": "str"
-    },
-    {
-      "file": "dlbcl_gex_colnames.txt",
-      "kind": "lines",
-      "bytes": 38496,
-      "sha256": "624368cd46e61bfc1bf4fa90ef829ac19f2d52649e3895ca20b538468653c50b",
-      "n": 6416,
-      "dtype": "str"
+      "provenance": "Millstein et al. (2020), GEO GSE132342: women with high-grade serous ovarian cancer from the contributing studies of the OTTA consortium; overall survival in days."
     },
     {
       "file": "mle_poisson.json",
@@ -140,21 +141,46 @@
       "N": 3
     },
     {
-      "file": "cox_loglik.json",
+      "file": "cox_deviance.json",
       "kind": "reference",
-      "bytes": 18446,
-      "sha256": "14b39ad3adc8ab303f15032ced107b80254a1b11329cafb0ab31072947bc8310",
-      "n_cases": 20,
-      "ties": ["efron", "breslow"],
-      "consumer": "statsmodels PHReg(ties='efron').loglike(beta)"
+      "bytes": 61745,
+      "sha256": "bb5dd637d31956c12a0dd3e31371905d7775de80dc80e42ad3bce57131998a06",
+      "n_cases": 3,
+      "ties": "breslow",
+      "consumer": "coxdev CoxDeviance(tie_breaking='breslow')"
+    },
+    {
+      "file": "otta_folds.json",
+      "kind": "json",
+      "bytes": 11441,
+      "sha256": "52a2b8b306a0ca3c52039302dc66222bc164a070333fb20330addc424e525491",
+      "generator": "sample.int",
+      "nfolds": 5,
+      "n": 3769
+    },
+    {
+      "file": "cox_enet_reference.json",
+      "kind": "golden",
+      "bytes": 14774,
+      "sha256": "0696009f6ec61b2fb349b4ac589423ad3e6dff0c58dfd8da11058bfabb9459a0",
+      "rounds": 1178,
+      "n_selected": 136
+    },
+    {
+      "file": "cox_cv_reference.json",
+      "kind": "golden",
+      "bytes": 6933,
+      "sha256": "34564af96e740f6169c90e5ecbe02962df4f18b0743184c5fc15158d19992737",
+      "n_lambda": 23,
+      "index_min": 18
     },
     {
       "file": "cvxr_consensus_golden.json",
       "kind": "golden",
-      "bytes": 131141,
-      "sha256": "8196a36875f04948847d90f3e82c31c783b8ea4cab92f7ef71511c78a0d9dd46",
-      "n_iter_enc": 112,
-      "K": 100
+      "bytes": 80134,
+      "sha256": "e6333194753254ee961e180b0186e9ab3fa0f7ba4524035d7322ac6823515930",
+      "n_iter_enc": 302,
+      "p": 513
     }
   ]
 }

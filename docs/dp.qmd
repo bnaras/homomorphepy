@@ -12,18 +12,17 @@ os.environ.setdefault("OMP_NUM_THREADS", "2")
 ## Introduction
 
 This page is a demonstration. The previous page, the [Cox threshold
-page](cox-threshold.qmd), fits the Cox model under threshold FHE: the
-fit matches the cleartext fit, no single party can decrypt, and the
-aggregator sees only the joint log-likelihood $\ell(\beta)$ at each
-optimizer query.
+page](cox-threshold.qmd), fits the Cox elastic net under threshold
+FHE: the fit matches the cleartext fit, no single party can decrypt,
+and the aggregator sees only the deviance and its gradient, summed
+over the sites, at each round.
 
 Here we ask what happens if each site also adds Gaussian noise of the
 kind an *output differential privacy* mechanism uses. The sensitivity
 $\Delta = 1$ below is a placeholder, so the $\varepsilon$ values are
 not a privacy guarantee. Adding the noise takes one extra
-`rng.normal()` call per site per query. With the optimizers used here,
-the fits are poor at any noise level that gives a small
-$\varepsilon$. The page runs the fits and reports the numbers.
+`rng.normal()` call per site per query. The page runs the fits and
+reports the numbers.
 
 ## A brief output-DP primer
 
@@ -35,7 +34,9 @@ is added or removed) is $\Delta$, then for any
 $\varepsilon \in (0, 1)$ and $\delta > 0$, choosing
 $\sigma \geq \Delta \sqrt{2\ln(1.25/\delta)}/\varepsilon$ makes a
 single release of $\tilde f$ satisfy $(\varepsilon, \delta)$
-differential privacy.
+differential privacy. For a query that returns a vector, the noise is
+added to every coordinate and $\Delta$ is the sensitivity in
+Euclidean norm.
 
 The optimizer issues many queries, so the per-query budget
 composes. We use *zCDP composition* [@BunSteinke2016]:
@@ -47,60 +48,121 @@ $\varepsilon = \rho + 2\sqrt{\rho \log(1/\delta)}$.
 ## The protocol
 
 The setup is identical to the [Cox threshold page](cox-threshold.qmd),
-except each site adds an independent Gaussian noise term to its local
-contribution before encryption. Since variances of independent
-normals add, the decrypted total is
-$\ell(\beta) + \mathcal{N}(0, \sigma^2)$ when each site adds
-$\mathcal{N}(0, \sigma^2/N)$.
+except each site adds an independent Gaussian noise term to each of
+the $p + 1$ numbers of its reply, the deviance and its gradient,
+before encryption. Since variances of independent normals add, each
+number of the decrypted total carries $\mathcal{N}(0, \sigma^2)$
+noise when each of the $N$ sites adds $\mathcal{N}(0, \sigma^2/N)$.
+The reply to the moments query, which is made once, is left as it is.
 
-## The Cox setup (same DLBCL data as the other Cox pages)
+## The setup (same data as the other Cox pages)
 
 ```{python}
 import numpy as np
-from homomorphepy import load_dlbcl, site_order
-from statsmodels.duration.hazard_regression import PHReg
+from homomorphepy.examples import cox
 
-df = load_dlbcl()
-COVARIATES = ["GCB_sig", "LN_sig", "Prolif_sig", "BMP6", "MHC2_sig"]
+site_data = cox.site_data()
+n = sum(d["x"].shape[0] for d in site_data.values())
+p = next(iter(site_data.values()))["x"].shape[1]
+n_sites = len(site_data)
 
-def site_frame(name):
-    m = (df["Subgroup"] == name).to_numpy()
-    return {
-        "time":   df["time"].to_numpy(dtype=float)[m],
-        "status": df["status"].to_numpy(dtype=int)[m],
-        "X":      np.column_stack([df[c].to_numpy(dtype=float)[m]
-                                   for c in COVARIATES]),
-    }
+alpha = cox.ALPHA
+lam = cox.penalty_weight()
+```
 
-cox_data = {name: site_frame(name) for name in site_order()}
+The data are the `{python} f"{n:,}"` women with high-grade serous
+ovarian cancer of @Millstein2020, from `{python} n_sites`
+contributing studies, with overall survival and the expression of
+`{python} p` genes. The model, $\alpha$, $\lambda$, and the site
+function `local_summary()` are those of the [Cox page](cox.qmd). The
+fit to compare with is the fit of that page on the sums of the sites'
+replies in the clear, without noise:
 
-agg_model = PHReg(df["time"], df[COVARIATES], status=df["status"],
-                  strata=df["Subgroup"].cat.codes, ties="efron")
-agg_coef  = np.asarray(agg_model.fit().params, dtype=float)
+```{python}
+from homomorphepy.examples.cox import enet_fit, local_summary, soft
 
-def local_cox_nll(data, beta):
-    b = np.asarray(beta, dtype=float).ravel()
-    model = PHReg(data["time"], data["X"],
-                  status=data["status"], ties="efron")
-    return float(-model.loglike(b))
+def plain_total(query):
+    return sum(local_summary(d, query) for d in site_data.values())
+
+fit_ref = enet_fit(plain_total, lam, alpha)
+dict(rounds=fit_ref.rounds, step=fit_ref.step,
+     genes=int((fit_ref.beta != 0).sum()))
+```
+
+## The loop at a fixed step
+
+The loop of the [Cox page](cox.qmd) uses the deviance to choose its
+step size and to decide when to stop. A noisy deviance cannot decide
+either. So the loop below takes the step size and the number of
+rounds from the fit without noise, and uses the gradient only.
+
+```{python}
+import math
+
+def enet_fit_fixed(total, lam, alpha, step, rounds):
+    m = np.asarray(total({"kind": "moments"}))
+    p = (len(m) - 1) // 2
+    n = m[0]
+    sigma = np.sqrt(m[p + 1:] / n - (m[1:p + 1] / n) ** 2)
+
+    def gradient(gamma):
+        tot = np.asarray(total({"kind": "deviance", "beta": gamma / sigma}))
+        return tot[1:] / (2 * n * sigma)
+
+    x = np.zeros(p); v = x; theta = 1.0
+    for _ in range(rounds):
+        x_new = soft(v - step * gradient(v), step, lam, alpha)
+        if (v - x_new) @ (x_new - x) > 0:                # restart
+            theta = 1.0
+            v = x_new
+        else:                                            # accelerate
+            theta_new = (1 + math.sqrt(1 + 4 * theta**2)) / 2
+            v = x_new + ((theta - 1) / theta_new) * (x_new - x)
+            theta = theta_new
+        x = x_new
+    return x / sigma
 ```
 
 ## Threshold setup and DP-noised workers
 
 The threshold setup is also the same as on the Cox threshold page.
 The only change is in each worker's local function: it adds an
-independent $\mathcal{N}(0, \sigma^2/N)$ draw to its local nLL before
-returning it. The noisy value is then encrypted as usual.
+independent $\mathcal{N}(0, \sigma^2/N)$ draw to each number of its
+deviance reply before returning it. The noisy values are then
+encrypted as usual.
 
 ```{python}
-import inspect
-from homomorphepy.examples import dp
+#| eval: false
+from homomorphepy import fhe_context, make_worker, make_threshold_master
 
-print(inspect.getsource(dp.fit_at_sigma))
+def fit_at_sigma(sigma, seed=1):
+    rng = np.random.default_rng(seed)   # stabilize the noise draws across runs
+
+    def noisy_summary(data, query):
+        value = local_summary(data, query)
+        if query["kind"] == "deviance" and sigma > 0:
+            value = value + rng.normal(0.0, sigma / math.sqrt(n_sites),
+                                       size=len(value))
+        return value
+
+    cc = fhe_context("CKKS", multiplicative_depth=1, scaling_mod_size=59,
+                     first_mod_size=60, batch_size=2048)
+    workers = [make_worker(name, data, noisy_summary)
+               for name, data in site_data.items()]
+    master = make_threshold_master("Aggregator", cc, workers)
+
+    # Every round is one decrypted release of p + 1 numbers.
+    def total(query):
+        return master.aggregate(
+            query, length=2 * p + 1 if query["kind"] == "moments" else p + 1)
+
+    return enet_fit_fixed(total, lam, alpha,
+                          step=fit_ref.step, rounds=fit_ref.rounds)
 ```
 
-Each fit is a full optimizer run through the encrypted channel, so
-the sweep is recorded once rather than run on every render:
+Each fit is a full run of the loop under threshold keys, so the sweep
+is recorded once rather than run on every render. `dp.sweep()` in
+`homomorphepy.examples` runs the code above at each $\sigma$:
 
 ```bash
 OMP_NUM_THREADS=2 uv run python docs/_recorded/record_dp_sweep.py
@@ -109,7 +171,6 @@ OMP_NUM_THREADS=2 uv run python docs/_recorded/record_dp_sweep.py
 ```{python}
 #| echo: false
 import json
-import math
 from pathlib import Path
 
 import pandas as pd
@@ -117,17 +178,21 @@ from IPython.display import Markdown
 
 rec = json.loads(Path("_recorded/dp_sweep.json").read_text())
 rows = pd.DataFrame(rec["rows"])
-covariates = list(rec["rows"][0]["coefficients"])
+# The recorded sweep used the step size and the rounds shown above.
+assert rec["reference"]["rounds"] == fit_ref.rounds
+assert rec["reference"]["step"] == fit_ref.step
 
 def pow10(s):
+    if s == 0:
+        return "$0$"
     return "$1$" if s == 1 else f"$10^{{{round(math.log10(s))}}}$"
 
-def sci(x, digits=4):
+def sci(x, digits=3):
     if x == 0:
         return "$0$"
     e = math.floor(math.log10(abs(x)))
     if -2 <= e < 4:
-        return f"${x:.{digits}g}$"
+        return f"${float(f'{x:.{digits}g}'):g}$"   # rounded, without an exponent
     return f"${x / 10**e:.{digits}g} \\times 10^{{{e}}}$"
 
 def md_table(header, body, caption):
@@ -135,101 +200,52 @@ def md_table(header, body, caption):
              "|" + "|".join("---:" for _ in header) + "|"]
     lines += ["| " + " | ".join(r) + " |" for r in body]
     return Markdown("\n".join(lines) + f"\n\n: {caption}")
-
-def sweep_table(method):
-    fits = rows[(rows["method"] == method) & (rows["sigma"] > 0)]
-    header = ["$\\sigma$", "Queries", *covariates,
-              "$\\max_j \\lvert \\hat\\beta_j - \\hat\\beta_j^{\\text{centralized}} \\rvert$"]
-    body = [[pow10(r.sigma), str(r.n_queries),
-             *(f"{r.coefficients[c]:.6f}" for c in covariates),
-             f"{r.max_abs_diff:.6f}"]
-            for r in fits.itertuples()]
-    label = "Nelder–Mead" if method == "Nelder-Mead" else method
-    return md_table(header, body,
-                    f"{label} over the threshold-DP nLL at {len(body)} values of $\\sigma$")
 ```
 
 The recorded sweep took `{python} f"{rec['wall_clock_minutes']:.1f}"`
 minutes.
 
-## Mechanical correctness: $\sigma = 0$ reproduces the threshold fit
-
-When the noise is zero the protocol reduces to the lossless
-threshold protocol. The fitted coefficients match the centralized fit
-to threshold-CKKS precision.
-
-```{python}
-#| echo: false
-clean = rows[(rows["method"] == "BFGS") & (rows["sigma"] == 0)].iloc[0]
-clean_diff = [abs(clean.coefficients[c] - clean.centralized[c]) for c in covariates]
-md_table(
-    ["Coefficient", "$\\hat\\beta$, centralized",
-     "$\\hat\\beta$, protocol at $\\sigma = 0$", "$\\lvert \\text{difference} \\rvert$"],
-    [[c, f"{clean.centralized[c]:.7f}", f"{clean.coefficients[c]:.7f}", sci(d)]
-     for c, d in zip(covariates, clean_diff)],
-    "Threshold-DP protocol at $\\sigma = 0$ (BFGS) vs the centralized cleartext fit",
-)
-```
-
-The maximum absolute coefficient difference at $\sigma = 0$ is
-`{python} Markdown(sci(max(clean_diff), 3))`. So any deviation from the
-centralized fit below comes from the noise.
-
 ## Increasing noise: where does it break?
 
-We sweep $\sigma$ across five orders of magnitude. Each fit is one
-full BFGS run over the threshold-DP encrypted nLL. BFGS estimates the
-gradient by finite differences of these nLL values.
+We sweep $\sigma$ across five orders of magnitude, after a fit at
+$\sigma = 0$, which checks the fixed-step loop under threshold keys
+against the fit without noise.
 
 ```{python}
 #| echo: false
-sweep_table("BFGS")
-```
-
-BFGS does not move from the zero starting point at any $\sigma > 0$;
-the rows show the starting values.
-
-## Nelder–Mead at the same noise scales
-
-The same sweep with Nelder–Mead. The starting simplex adds
-`{python} f"{dp.NM_SIMPLEX_STEP:g}"` to one coordinate per vertex. The
-search stops when the spread of objective values over the simplex is at
-most `{python} Markdown(sci(dp.NM_RELTOL))` relative to the starting value, or
-after `{python} dp.NM_MAXFEV` evaluations.
-
-```{python}
-#| echo: false
-sweep_table("Nelder-Mead")
+md_table(
+    ["$\\sigma$", "Rounds", "Genes selected", "Genes selected in one fit only",
+     "$\\max_j \\lvert \\hat\\beta_j - \\hat\\beta_j^{\\text{no noise}} \\rvert$"],
+    [[pow10(r.sigma), str(r.rounds), str(r.genes), str(r.genes_differ),
+      sci(r.max_abs_diff)] for r in rows.itertuples()],
+    f"The fixed-step fit under threshold keys at {len(rows)} values of "
+    "$\\sigma$, against the fit without noise",
+)
 ```
 
 Fidelity decays as $\sigma$ grows.
 
 ## Privacy budget
 
-For the fits at the first three values of $\sigma$, with
-sensitivity $\Delta = 1$ (placeholder) and target
-$\delta = 10^{-5}$, zCDP composition gives:
+For the fits with noise, with sensitivity $\Delta = 1$ (placeholder)
+and target $\delta = 10^{-5}$, zCDP composition gives:
 
 ```{python}
 def zcdp_to_eps(rho, delta=1e-5):
     return rho + 2 * np.sqrt(rho * np.log(1 / delta))
 
-first_three = sorted(s for s in rows["sigma"].unique() if s > 0)[:3]
-budget = pd.concat([
-    rows[(rows["method"] == m) & rows["sigma"].isin(first_three)][["method", "sigma", "n_queries"]]
-    for m in ("BFGS", "Nelder-Mead")])
-budget["rho_per_query"] = (1 / budget["sigma"]) ** 2 / 2
-budget["rho_total"]     = budget["n_queries"] * budget["rho_per_query"]
+budget = rows.loc[rows["sigma"] > 0, ["sigma", "rounds"]].copy()
+budget["rho_per_round"] = (1 / budget["sigma"]) ** 2 / 2
+budget["rho_total"]     = budget["rounds"] * budget["rho_per_round"]
 budget["epsilon_at_delta_1e_minus_5"] = zcdp_to_eps(budget["rho_total"])
 ```
 
 ```{python}
 #| echo: false
 md_table(
-    ["Optimizer", "$\\sigma$", "Queries $k$", "$\\rho$ per query",
+    ["$\\sigma$", "Rounds $k$", "$\\rho$ per round",
      "$\\rho_{\\text{total}} = k\\rho$", "$\\varepsilon$ at $\\delta = 10^{-5}$"],
-    [["Nelder–Mead" if r.method == "Nelder-Mead" else r.method,
-      pow10(r.sigma), str(r.n_queries), sci(r.rho_per_query), sci(r.rho_total),
+    [[pow10(r.sigma), str(r.rounds), sci(r.rho_per_round), sci(r.rho_total),
       sci(r.epsilon_at_delta_1e_minus_5)]
      for r in budget.itertuples()],
     "zCDP composition; sensitivity $\\Delta = 1$, target $\\delta = 10^{-5}$",

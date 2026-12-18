@@ -13,7 +13,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "2")
 
 This page is a demonstration. It fits an L2-regularized logistic
 regression across $N$ sites by consensus ADMM under threshold FHE, the
-protocol the [Cox-lasso](cox-lasso.qmd) page uses. Each site solves
+protocol the [Cox elastic net](cox-enet.qmd) page uses. Each site solves
 its local problem with cvxpy, and the aggregator decrypts only the
 average of the sites' encrypted vectors.
 
@@ -251,7 +251,7 @@ cc = fhe_context("CKKS", multiplicative_depth=1, scaling_mod_size=59,
 ```
 
 The DP version of the consensus step. The only change from the
-Cox-lasso page's `encrypted_consensus()` is the
+Cox elastic net page's `encrypted_consensus()` is the
 `rng.normal(0.0, sigma * np.sqrt(N), size=P)` term inside the
 per-site step:
 

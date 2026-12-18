@@ -18,8 +18,8 @@ share their data. It uses fully homomorphic encryption through the
 BFV and BGV for exact integers — with *n*-of-*n* threshold key
 generation so that no single party can decrypt. On top of these it
 ships master/worker primitives that let ordinary Python modeling code —
-`scipy.optimize.minimize()`, stratified Cox partial likelihoods from
-`statsmodels`, convex programs via `cvxpy` — run across sites.
+`scipy.optimize.minimize()`, Cox deviances from `coxdev`, convex
+programs via `cvxpy` — run across sites.
 
 Version `{python} homomorphepy.__version__`, wrapping OpenFHE 1.5.1.
 Install it by
@@ -28,8 +28,8 @@ Install it by
 pip install homomorphepy
 ```
 
-The `cox` and `cox-lasso` pages also use `statsmodels` and `cvxpy`,
-which are optional rather than required:
+The Cox pages also use `coxdev` and `cvxpy`, which are optional
+rather than required:
 
 ```bash
 pip install "homomorphepy[stats]"
@@ -57,13 +57,14 @@ distributed protocols:
 
 **Distributed statistical modeling under FHE**
 
-- [`cox`](cox.qmd) — stratified Cox regression distributed across
-  sites under CKKS.
+- [`cox`](cox.qmd) — a study-stratified Cox elastic net on gene
+  expression in ovarian cancer, across twenty sites under CKKS.
 - [`cox-threshold`](cox-threshold.qmd) — the same fit under
   *n*-of-*n* threshold key generation, so no single party can decrypt.
-- [`cox-lasso`](cox-lasso.qmd) — a Cox-lasso fit by consensus ADMM,
-  with `cvxpy` at each site, under threshold FHE on the DLBCL
-  gene-expression data.
+- [`cox-cv`](cox-cv.qmd) — the penalty weight of that fit chosen by
+  cross-validation across the sites.
+- [`cox-enet`](cox-enet.qmd) — the same model fitted by consensus
+  ADMM, with `cvxpy` at each site, under threshold FHE.
 - [`secure-inference`](secure-inference.qmd) — two-party encrypted
   prediction.
 - [`encrypted-regression`](encrypted-regression.qmd) — logistic

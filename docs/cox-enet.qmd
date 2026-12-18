@@ -1,0 +1,514 @@
+---
+title: "Federated Cox Elastic Net via Consensus ADMM"
+---
+
+```{python}
+#| include: false
+import os
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+
+# The two ADMM runs are too slow for a render. Their results are read
+# from the recorded run, written by docs/_recorded/record_cox_enet.py
+# from the same code; the constants come from the example module.
+import json
+from pathlib import Path
+from homomorphepy.examples.cox import ALPHA
+from homomorphepy.examples.cox_enet import RHO, MAX_ITER, TOL
+
+rec = json.loads(Path("_recorded/cox_enet_run.json").read_text())
+```
+
+## Introduction
+
+This page runs the threshold-FHE consensus-ADMM protocol on a real,
+high-dimensional survival problem: the study-stratified Cox model with
+the elastic net penalty on the ovarian cancer data of @Millstein2020,
+the model and the data of the [Cox page](cox.qmd).
+
+The [Cox](cox.qmd) and [Cox threshold](cox-threshold.qmd) pages run an
+optimizer at the master, which asks the sites for the deviance and its
+gradient at each round. That does not work for cvxpy, which does not
+call a function we supply: it converts a symbolic problem once to a
+standard form and passes that to a solver. Instead we use *federated
+consensus ADMM* [@BoydParikhChuPeleatoEckstein2011]. The global
+problem is split into per-site subproblems, each solved by cvxpy in
+the clear, and only the cross-site *consensus average* is encrypted.
+Disciplined parametrized programming (DPP) keeps the per-site solves
+fast: between iterations only the `Parameter` values change, not the
+problem structure.
+
+We develop the fit in two passes. First we run the whole thing in the
+clear: standardize, and solve the consensus ADMM with an ordinary
+unencrypted average, checking against the reference fit of the
+[Cox page](cox.qmd). Then we put it under threshold FHE, replacing
+each cross-site sum — the standardization moments and the
+per-iteration consensus average — with one round of the
+encrypted-summation primitive, and confirm the encrypted fit
+reproduces the in-the-clear one.
+
+> **Reproducibility and verification.** Standardization, key
+> generation and the encrypted standardization round run live on this
+> page. The two ADMM runs do not: every ADMM iteration repeats the
+> per-site cvxpy solves, which is too slow for a render. Their results
+> come from a recorded run produced by
+> `docs/_recorded/record_cox_enet.py`, which calls the same code; the
+> page reads the JSON it writes and reports the run's wall-clock time
+> at the end. To verify the results, re-run the script:
+>
+> ```bash
+> OMP_NUM_THREADS=2 uv run python docs/_recorded/record_cox_enet.py
+> ```
+>
+> Threshold key generation is randomized, so a re-run reproduces the
+> recorded coefficients up to CKKS approximation noise, not
+> bit-for-bit.
+
+## The global problem and its consensus split
+
+```{python}
+#| echo: false
+from homomorphepy import load_otta, load_otta_gex, site_order
+
+_df = load_otta()
+_gex, _, _ = load_otta_gex()
+coh = dict(n=len(_df), p=_gex.shape[1], sites=len(site_order()))
+```
+
+The data are `{python} f"{coh['n']:,}"` women with high-grade serous
+ovarian cancer, with overall survival and the expression of
+$p = `{python} coh["p"]`$ genes, from $N = `{python} coh["sites"]`$
+contributing studies. Each study is a site. With per-site
+standardized design matrices $X_k \in \mathbb{R}^{n_k \times p}$,
+event times $t_k$, status $\delta_k$, a shared coefficient
+$\gamma \in \mathbb{R}^p$ on the standardized scale, and the
+per-stratum Cox partial log-likelihood $\ell_k$ in Breslow form, the
+global problem is
+
+$$
+\min_{\gamma \in \mathbb{R}^p}\;
+-\frac{1}{n}\sum_{k=1}^{N}\ell_k(\gamma)\;+\;\lambda\,P_\alpha(\gamma),
+\qquad
+P_\alpha(\gamma) = \alpha\lVert\gamma\rVert_1
+  + \tfrac{1}{2}(1-\alpha)\lVert\gamma\rVert_2^2 ,
+$$
+
+with $n$ the total number of patients. The mixing weight
+$\alpha = `{python} ALPHA`$ and the penalty weight $\lambda$ are those
+of the [Cox page](cox.qmd).
+
+Because the partial likelihood factorizes additively across strata,
+the consensus split introduces per-site copies $x_k$ and a global
+consensus $z$:
+
+$$
+\min_{\{x_k\},\,z}\;
+\sum_k\Bigl(-\tfrac{1}{n}\ell_k(x_k)\Bigr) + \lambda P_\alpha(z)
+\quad\text{s.t.}\quad x_k = z,\ \forall k,
+$$
+
+with augmented-Lagrangian iteration
+
+$$
+\begin{aligned}
+x_k^{t+1} &= \arg\min_x -\tfrac{1}{n}\ell_k(x) + \tfrac{\rho}{2}\lVert x - z^t + u_k^t\rVert_2^2,\\
+z^{t+1}   &= S_{1/(N\rho)}\!\Bigl(\tfrac{1}{N}\sum_k (x_k^{t+1}+u_k^t)\Bigr),\\
+u_k^{t+1} &= u_k^t + (x_k^{t+1}-z^{t+1}),
+\end{aligned}
+$$
+
+where
+$S_\tau(v)=\operatorname{sign}(v)\max(|v|-\tau\lambda\alpha,0)\,/\,(1+\tau\lambda(1-\alpha))$
+is the proximal map of $\tau\lambda P_\alpha$. The $x$-update is the
+per-site cvxpy solve; the $z$-update needs the cross-site average
+$\bar w=\tfrac1N\sum_k(x_k+u_k)$, which traverses the encrypted
+channel at every iteration; the proximal map is closed-form at the
+aggregator and adds no cryptographic depth.
+
+## The federated fit in the clear
+
+We load the data, split them by study, and keep each site's raw
+expression matrix, event times, and status. The penalty weight and
+the reference fit come from the [Cox page](cox.qmd).
+
+```{python}
+import numpy as np
+from homomorphepy import load_otta, load_otta_gex, site_order
+from homomorphepy.examples import cox
+
+df = load_otta()                       # 3769 patients: survival, study
+gex, _, gene_names = load_otta_gex()   # 3769 patients x 513 genes
+
+def site_raw(name):
+    m = (df["site"] == name).to_numpy()
+    return {"name":   name,
+            "X":      gex[m],
+            "time":   df["time"].to_numpy(dtype=float)[m],
+            "status": df["status"].to_numpy(dtype=int)[m]}
+
+sites_raw = [site_raw(name) for name in site_order()]
+N_sites   = len(sites_raw)
+N_total   = sum(len(s["time"]) for s in sites_raw)
+P         = gex.shape[1]
+LAMBDA    = cox.penalty_weight()
+```
+
+Here $\lambda$ = `{python} f"{LAMBDA:.4g}"`.
+
+We standardize the features so the penalty applies uniformly across
+predictors on different scales. The pooled mean and variance are
+additive over sites: site $k$ contributes $S_k=\sum_{i\in k}x_i$ and
+$Q_k=\sum_{i\in k}x_i^2$, from which $\mu=\tfrac1{n}\sum_k S_k$ and
+$\sigma^2=\tfrac1{n}\sum_k Q_k-\mu^2$. In the clear this is a pair of
+column sums.
+
+```{python}
+def pool_plain(sites, n_total):
+    s = sum(s["X"].sum(axis=0) for s in sites)
+    q = sum((s["X"] ** 2).sum(axis=0) for s in sites)
+    mu     = s / n_total
+    sigma2 = np.maximum(q / n_total - mu**2, np.finfo(float).eps)
+    return {"n_total": n_total, "mu": mu, "sigma": np.sqrt(sigma2)}
+
+# Each site standardizes its own rows with the pooled moments.
+def standardize(sites, pool):
+    return [{**s, "X": (s["X"] - pool["mu"]) / pool["sigma"]} for s in sites]
+
+pool      = pool_plain(sites_raw, N_total)
+sites_std = standardize(sites_raw, pool)
+sigma     = pool["sigma"]
+```
+
+The target is the reference fit of the [Cox page](cox.qmd), on the
+standardized scale.
+
+```{python}
+gamma_reference = np.asarray(cox.reference()["beta_reference"]) * sigma
+```
+
+The distributed fit splits the objective into per-site subproblems
+tied by a consensus variable. Each local problem is built so DPP
+applies: $z$ and $u$ enter as `Parameter`s whose values change every
+ADMM iteration while the symbolic structure does not; $X_k$, time,
+status, and $\rho$ are constants.
+
+Let $\tau_1 < \dots < \tau_G$ be the distinct death times at site
+$k$, with $d_b$ deaths at $\tau_b$ and risk set $R_b$. With
+$\eta = X_k x$, the Breslow partial log-likelihood is
+
+$$
+-\ell_k(x) \;=\; \sum_{b=1}^{G} d_b \log\!\sum_{j \in R_b} e^{\eta_j}
+  \;-\; \sum_{i:\,\delta_i = 1} \eta_i .
+$$
+
+Written with one `log_sum_exp()` per death time, a patient enters as
+many exponentials as there are risk sets that contain her. The local
+problem instead has one more variable $s_b$ per death time, standing
+for $\log\sum_{j\in R_b}e^{\eta_j}$. The risk set $R_b$ is the block
+$B_b$ of patients with time in $[\tau_b, \tau_{b+1})$ together with
+$R_{b+1}$, so the constraints
+
+$$
+\sum_{j \in B_b} e^{\eta_j - s_b} \;+\; e^{s_{b+1} - s_b} \;\le\; 1,
+\qquad b = 1, \dots, G
+$$
+
+(without the second term for $b = G$) say that
+$s_b \ge \log\sum_{j\in R_b}e^{\eta_j}$, and minimizing
+$\sum_b d_b s_b - \sum_{i:\delta_i=1}\eta_i$ makes them hold with
+equality. Each patient now enters one exponential.
+
+```{python}
+import inspect
+from homomorphepy.examples import cox_enet
+
+print(inspect.getsource(cox_enet.build_local))
+print(inspect.getsource(cox_enet.solve_local))
+```
+
+```{python}
+#| eval: false
+from homomorphepy.examples.cox_enet import build_local
+
+sites_problem = [build_local(s["X"], s["time"], s["status"], RHO, N_total)
+                 for s in sites_std]
+```
+
+The ADMM driver below is the whole federated algorithm. How the
+cross-site average is formed is left to its `consensus` argument, a
+function of the per-site $(x_k,u_k)$ vectors. Everything else (the
+local cvxpy solves, the $z$-update, the dual update, the stopping
+rule) is ordinary Python. The recorded run calls it first with an
+unencrypted average and then, unchanged, with an encrypted one.
+
+A note on the constants. We fix $\rho$ = `{python} f"{RHO:g}"` and a
+cap of `{python} MAX_ITER` iterations, and stop when the absolute rule
+`primal < tol and dual < tol` holds, with
+`tol` = `{python} f"{TOL:g}"`; the primal residual is
+$\bigl(\sum_k\lVert x_k^{t+1}-z^{t+1}\rVert^2\bigr)^{1/2}$ and the
+dual residual is $\rho\sqrt{N}\lVert z^{t+1}-z^t\rVert$. The sites'
+solves within an iteration do not depend on one another, and the
+driver runs them on `cores` threads at a time. `soft` is the proximal
+map $S_\tau$, the one the optimizer of the [Cox page](cox.qmd) uses.
+
+```{python}
+print(inspect.getsource(cox_enet.run_admm))
+print(inspect.getsource(cox_enet.plain_consensus))
+```
+
+```{python}
+#| eval: false
+from homomorphepy.examples.cox_enet import run_admm, plain_consensus
+
+z_ref, ref_trajectory = run_admm(sites_problem, plain_consensus, LAMBDA)
+n_iter_ref = len(ref_trajectory)
+```
+
+```{python}
+#| echo: false
+z_ref = np.asarray(rec["z_ref"])
+z_enc = np.asarray(rec["z_enc"])
+```
+
+In the clear the consensus is a single line — the average of the
+$(x_k+u_k)$ vectors. In the recorded run the unencrypted ADMM stops
+after `{python} rec["n_iter_ref"]` iterations and matches the
+reference fit to
+`{python} f"{np.max(np.abs(z_ref - gamma_reference)):.1e}"` in maximum
+absolute coefficient difference on the standardized scale.
+
+## The same fit under threshold FHE
+
+Three quantities cross a site boundary: the standardization moments
+$(S_k,Q_k)$ with the site's number of patients, and, at each ADMM
+iteration, the consensus sum $\sum_k(x_k+u_k)$ and the squared primal
+residuals $\lVert x_k-z\rVert^2$ of the stopping rule. `run_admm`
+forms the primal residual in the clear here; in a deployment it is one
+more sum of the same kind. Each of the first two is a sum over sites,
+so each becomes one round of the same threshold-FHE summation
+primitive the master/worker fits use: every site encrypts its
+contribution under the joint public key, the aggregator adds the
+encrypted contributions, and the total is recovered by $n$-of-$n$
+partial decryption. For the consensus, the encrypted total is first
+scaled by $1/N$, so what is decrypted is the average $\bar w$. The
+local cvxpy work and `run_admm` are untouched.
+
+We use the same threshold infrastructure as the [Cox threshold
+page](cox-threshold.qmd): a CKKS context and
+`make_threshold_master()`, which enables `MULTIPARTY` on it and runs
+the key-generation chain through the sites. Each site generates its
+own share and keeps it; only public keys move along the chain, so no
+party — the aggregator included — ever holds the joint secret.
+
+So the sites have to exist before the aggregator does. Here we give
+each study a site object to hold its share.
+
+```{python}
+from homomorphepy import fhe_context, make_worker, make_threshold_master
+from homomorphepy.examples.cox import CKKS_PARAMS
+
+cc = fhe_context("CKKS", **CKKS_PARAMS)
+
+key_sites = [make_worker(s["name"], None, lambda data, theta: None) for s in sites_raw]
+
+master = make_threshold_master("Aggregator", cc, key_sites)
+CKKS_PARAMS
+```
+
+Apart from the encrypted values in each round, this setup is the only
+exchange between the aggregator and the sites. Each site kept its own
+secret share and a copy of the public parameters, and everything below
+encrypts with `site.encrypt(value)`, which uses those parameters.
+`site.params` returns them as an `OpenFHEParams` object. Its class
+has two slots, the crypto context and the joint public key, and none
+for a key share:
+
+```{python}
+type(key_sites[0].params).__name__, key_sites[0].params.__slots__
+```
+
+The standardization round is `pool_plain` with the sums encrypted:
+each site encrypts its number of patients, $S_k$ and $Q_k$, the
+aggregator sums under encryption and threshold-decrypts the pooled
+moments. The decrypted moments go back to the sites, which
+standardize their own rows with them.
+
+```{python}
+# Site side. Each site forms its own moments and encrypts them under
+# the joint key; what leaves is encrypted. Encrypting at the
+# aggregator instead would mean handing it the per-site column sums in
+# the clear first, which is the disclosure this round exists to avoid.
+def site_moments(site, s):
+    return site.encrypt(np.concatenate(
+        ([s["X"].shape[0]], s["X"].sum(axis=0), (s["X"] ** 2).sum(axis=0))))
+
+# Aggregator side. It receives only the encrypted moments, adds them,
+# and decrypts the totals.
+def pool_encrypted(master, parts, p):
+    m = np.asarray(master.decrypt(sum(parts), length=2 * p + 1), dtype=float)
+    n_total = m[0]
+    mu      = m[1:p + 1] / n_total
+    sigma2  = np.maximum(m[p + 1:] / n_total - mu**2, np.finfo(float).eps)
+    return {"n_total": n_total, "mu": mu, "sigma": np.sqrt(sigma2)}
+
+moment_parts = [site_moments(k, s) for k, s in zip(key_sites, sites_raw, strict=True)]   # at the sites
+fhe_pool     = pool_encrypted(master, moment_parts, P)
+pool_agree   = {"n":     float(abs(fhe_pool["n_total"] - N_total)),
+                "mu":    float(np.max(np.abs(fhe_pool["mu"]    - pool["mu"]))),
+                "sigma": float(np.max(np.abs(fhe_pool["sigma"] - pool["sigma"])))}
+
+# The decrypted moments go back to the sites, which standardize their
+# own rows with them.
+sites_std_fhe = standardize(sites_raw, fhe_pool)
+```
+
+The encrypted moments agree with the unencrypted `pool` to
+`{python} f"{pool_agree['mu']:.1e}"` (mean) and
+`{python} f"{pool_agree['sigma']:.1e}"` (SD), the CKKS approximation
+error.
+
+The encrypted ADMM below runs on the design the encrypted round
+produced: each site's rows, standardized with the decrypted pooled
+moments. The in-the-clear design serves only as the reference. The
+consensus round is the only piece left to encrypt. It mirrors
+`plain_consensus`. Each site encrypts its own $(x_k+u_k)$. The
+aggregator sums the encrypted values, scales by $1/N$ (one
+multiplication by an unencrypted constant, which uses one level of
+multiplicative depth), and threshold-decrypts the length-$p$ average.
+The proximal map is applied to that average in the clear at the
+aggregator.
+
+```{python}
+# Site side: site k forms x_k + u_k and encrypts it. What leaves the
+# site is encrypted.
+def site_consensus_term(site, x_k, u_k):
+    return site.encrypt(x_k + u_k)
+
+# Aggregator side: it receives only the encrypted terms, adds them,
+# scales by 1/N, and decrypts the average.
+def aggregate_consensus(master, cts, p):
+    return np.asarray(master.decrypt(sum(cts) * (1.0 / len(cts)), length=p), dtype=float)
+
+# One consensus round: the site step at every site, then the
+# aggregator step.
+def encrypted_consensus(site_x, site_u):
+    return aggregate_consensus(
+        master,
+        [site_consensus_term(k, x, u) for k, x, u in zip(key_sites, site_x, site_u, strict=True)],
+        P)
+```
+
+```{python}
+#| eval: false
+# The local problems, on the design the encrypted round produced.
+sites_problem_fhe = [
+    build_local(s["X"], s["time"], s["status"], RHO, round(fhe_pool["n_total"]))
+    for s in sites_std_fhe]
+z_enc, trajectory = run_admm(sites_problem_fhe, encrypted_consensus, LAMBDA)
+n_iter_enc = len(trajectory)
+```
+
+```{python}
+#| echo: false
+# The sentence below states this agreement, and the text says that
+# both runs stop by the residual rule and not at the cap.
+assert np.max(np.abs(z_enc - z_ref)) < 1e-4
+assert rec["n_iter_ref"] < MAX_ITER and rec["n_iter_enc"] < MAX_ITER
+```
+
+`run_admm` is called unchanged, on local problems built from the
+encrypted-round design and with `encrypted_consensus` in place of
+`plain_consensus`. In the recorded run the encrypted ADMM ran for
+`{python} rec["n_iter_enc"]` iterations, and its coefficients differ
+from the unencrypted run by at most
+`{python} f"{np.max(np.abs(z_enc - z_ref)):.1e}"`.
+
+## Comparison with the reference fit
+
+We compare the threshold-FHE consensus to the reference fit on both
+the standardized scale (where ADMM lives) and the back-transformed
+original gene-expression scale.
+
+```{python}
+import pandas as pd
+
+beta_orig_ref = gamma_reference / sigma
+beta_orig_enc = z_enc           / sigma
+cmp = pd.DataFrame({
+    "Scale":        ["standardized", "original"],
+    "Max abs diff": [np.max(np.abs(z_enc - gamma_reference)),
+                     np.max(np.abs(beta_orig_enc - beta_orig_ref))],
+    "L1 diff":      [np.sum(np.abs(z_enc - gamma_reference)),
+                     np.sum(np.abs(beta_orig_enc - beta_orig_ref))],
+})
+
+n_ref   = int(np.sum(gamma_reference != 0))
+n_enc   = int(np.sum(z_enc != 0))
+n_inter = int(np.sum((gamma_reference != 0) & (z_enc != 0)))
+cmp.style.format({"Max abs diff": "{:.2e}", "L1 diff": "{:.2e}"}).hide(axis="index")
+```
+
+The reference fit selects `{python} n_ref` genes and the encrypted
+ADMM fit selects `{python} n_enc`; `{python} n_inter` genes are
+selected by both.
+
+The figure below shows the consensus trajectory $z^t$ for the eight
+genes with largest $|z|$ at convergence, with the reference fit drawn
+as a horizontal line.
+
+```{python}
+#| label: fig-admm
+#| fig-cap: "Consensus trajectories for the eight largest-magnitude coefficients. Solid lines are the encrypted ADMM iterates; dashed lines are the reference fit. Standardized scale."
+#| fig-width: 9
+#| fig-height: 4.8
+import matplotlib.pyplot as plt
+
+traj = np.asarray(rec["trajectory_top"])      # (iterations, 8)
+top8 = np.asarray(rec["top8"])                # gene columns, counted from zero
+
+fig, axes = plt.subplots(2, 4, figsize=(9, 4.8), constrained_layout=True)
+it = np.arange(1, traj.shape[0] + 1)
+for ax, j, col in zip(axes.ravel(), range(8), top8, strict=True):
+    ax.plot(it, traj[:, j], lw=1.6, color="steelblue")
+    ax.axhline(gamma_reference[col], ls="--", color="black", lw=1.0)
+    ax.set_title(gene_names[col], fontsize=9)
+    ax.tick_params(labelsize=8)
+for ax in axes[-1]:
+    ax.set_xlabel("ADMM iteration", fontsize=9)
+for ax in axes[:, 0]:
+    ax.set_ylabel(r"$z^t$", fontsize=9)
+
+plt.show()
+```
+
+In the recorded run the unencrypted ADMM took
+`{python} f"{rec['seconds_ref'] / 60:.0f}"` minutes and the encrypted
+ADMM `{python} f"{rec['seconds_enc'] / 60:.0f}"` minutes, with the
+sites' solves on `{python} rec["cores"]` threads.
+
+## What the protocol hides and reveals
+
+The aggregator learns the pooled per-gene sums $\sum_k S_k$ and
+$\sum_k Q_k$ and the total number of patients (the standardization
+round), and, at every ADMM iteration, the cross-site average $\bar w$
+before the proximal map and the primal residual. Each is an
+aggregated population-level statistic over
+`{python} f"{N_total:,}"` patients, not patient-level data. None of
+the per-site design matrices $X_k$, the per-site $(S_k,Q_k)$, or the
+per-site $(x_k+u_k)$ vectors reaches the aggregator in cleartext.
+Decryption at every step is $n$-of-$n$ threshold: no single party —
+the aggregator included — can recover any intermediate quantity
+unilaterally.
+
+Two steps on this page would not exist in a real deployment. The
+unencrypted reference pass forms the per-site averages that the
+protocol keeps encrypted, and the reference fit pools all the data.
+We can run both only because this page holds all the sites' data in
+one process. A deployment also has to choose $\rho$ without the
+reference fit.
+
+A deployment can instead choose $\rho$ on a surrogate cohort built
+from public design facts, as the [consensus ADMM under
+DP](consensus-admm-dp.qmd) page does. When the protocol also spends a
+privacy budget, as on that page, encrypting the sweep is not enough,
+and the constants have to be chosen from data that does not count
+against the budget.

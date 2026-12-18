@@ -34,9 +34,9 @@ aggregator, and the protocol connecting them — on top of the
 encryption provided by the `openfhe-python` binding.
 
 The point worth keeping in view is that **the statistical machinery
-does not change**. The pages here fit Cox models with `statsmodels`,
-maximum likelihood with `scipy.optimize.minimize()`, and penalized
-regression with `cvxpy`, all unmodified. Only the function that
+does not change**. The pages here fit Cox models with deviances from
+`coxdev`, maximum likelihood with `scipy.optimize.minimize()`, and
+penalized regression with `cvxpy`, all unmodified. Only the function that
 returns the summary at each iteration is different.
 
 ## Terms you will meet
@@ -282,13 +282,16 @@ be platforms for such model fitting.
 
 - [Distributed Maximum Likelihood Estimation](mle.qmd) — the smallest
   complete model fit, and the place to start in this group.
-- [Distributed Stratified Cox Regression](cox.qmd) — survival analysis
-  across sites, using `statsmodels` unchanged.
+- [Distributed Stratified Cox Regression](cox.qmd) — a Cox elastic
+  net on gene expression in ovarian cancer across twenty sites, using
+  `coxdev` unchanged at each site.
 - [Distributed Cox Regression with Threshold Key Generation](cox-threshold.qmd)
   — the same fit with no single party able to decrypt.
-- [Federated Cox-Lasso via Consensus ADMM on DLBCL](cox-lasso.qmd) —
-  convex optimization across sites, using `cvxpy` unchanged, on DLBCL
-  gene expression data.
+- [Federated Cross-Validation for the Cox Elastic Net](cox-cv.qmd) —
+  the penalty weight of that fit chosen across the sites.
+- [Federated Cox Elastic Net via Consensus ADMM](cox-enet.qmd) —
+  the same model by convex optimization across sites, using `cvxpy`
+  unchanged.
 
 **Prediction and retrieval.** Two parties, one holding a model and
 one holding data, neither willing to reveal theirs.
