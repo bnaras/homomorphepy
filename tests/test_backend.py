@@ -27,7 +27,7 @@ def test_missing_backend_explains_the_mislabeled_wheel():
     # The trap worth naming explicitly: pip reports success off
     # Linux/CPython-3.12 and the import fails afterwards.
     assert "py3-none-any" in msg or "mislabeled" in msg
-    assert "1.5.1.0.24.4" in msg
+    assert "1.6.1.0.24.4" in msg
     assert "Installing the crypto backend" in msg
 
 

@@ -990,7 +990,7 @@ wheels = [
 
 [[package]]
 name = "homomorphepy"
-version = "1.0"
+version = "1.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -1036,7 +1036,7 @@ requires-dist = [
     { name = "coxdev", marker = "extra == 'stats'", specifier = ">=0.5.0" },
     { name = "cvxpy", marker = "extra == 'stats'", specifier = ">=1.5" },
     { name = "numpy", specifier = ">=1.24" },
-    { name = "openfhe", marker = "python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'openfhe'", specifier = "==1.5.1.0.24.4" },
+    { name = "openfhe", marker = "python_full_version == '3.12.*' and platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'openfhe'", specifier = "==1.6.1.0.24.4" },
     { name = "pandas", specifier = ">=2.0" },
     { name = "scipy", specifier = ">=1.11" },
 ]
@@ -2333,10 +2333,13 @@ wheels = [
 
 [[package]]
 name = "openfhe"
-version = "1.5.1.0.24.4"
+version = "1.6.1.0.24.4"
 source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" } },
+]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c4/f4/671d48d5e45fd2d7a02e55bcc122dcb4c4509019ba41990c624eab5bcd19/openfhe-1.5.1.0.24.4-py3-none-any.whl", hash = "sha256:b39f50f570ea1236dc8a8c64b01552848eb66c068592c4178fa37249f182106e", size = 3977885, upload-time = "2026-04-10T19:49:31.073Z" },
+    { url = "https://files.pythonhosted.org/packages/85/5a/3b0672fb55f0c3848a46c940e884b517f9472aa548d93ea05799740800ef/openfhe-1.6.1.0.24.4-py3-none-any.whl", hash = "sha256:8fcd65a0862d6640a255408b55a0df639790bac2cce2aec5f7df810b53af043a", size = 5069048, upload-time = "2026-10-27T23:53:03.139Z" },
 ]
 
 [[package]]

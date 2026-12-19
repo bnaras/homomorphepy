@@ -21,7 +21,7 @@ ships master/worker primitives that let ordinary Python modeling code —
 `scipy.optimize.minimize()`, Cox deviances from `coxdev`, convex
 programs via `cvxpy` — run across sites.
 
-Version `{python} homomorphepy.__version__`, wrapping OpenFHE 1.5.1.
+Version `{python} homomorphepy.__version__`, wrapping OpenFHE 1.6.1.
 Install it by
 
 ```bash

@@ -31,10 +31,10 @@ _INSTALL_HELP = """\
 homomorphepy needs the `openfhe` extension module, which is not importable.
 
   Linux x86_64, CPython 3.12 (Ubuntu 24.04):
-      pip install 'openfhe==1.5.1.0.24.4'
+      pip install 'openfhe==1.6.1.0.24.4'
       # Ubuntu 22.04 wants ...0.22.4 instead. The Ubuntu release is
       # encoded in the VERSION, not the wheel tag, so never pin with
-      # a wildcard: 'openfhe==1.5.1.0.*' resolves to the 24.04 build
+      # a wildcard: 'openfhe==1.6.1.0.*' resolves to the 24.04 build
       # on both.
 
   macOS, Windows, or any other CPython:

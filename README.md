@@ -91,11 +91,11 @@ on Ubuntu, so `pip install` succeeds on other platforms and
 
 ```
 # Linux x86_64, CPython 3.12 (Ubuntu 24.04)
-uv pip install 'openfhe==1.5.1.0.24.4'   # Ubuntu 22.04: ...0.22.4
+uv pip install 'openfhe==1.6.1.0.24.4'   # Ubuntu 22.04: ...0.22.4
 ```
 
 The Ubuntu release is encoded in the version, so pin all six
-components; `openfhe==1.5.1.0.*` resolves to the 24.04 build on 22.04.
+components; `openfhe==1.6.1.0.*` resolves to the 24.04 build on 22.04.
 On other platforms, build
 [openfhe-python](https://github.com/openfheorg/openfhe-python) from
 source against a local OpenFHE and install the resulting wheel.

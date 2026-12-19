@@ -44,7 +44,7 @@ Source = "https://github.com/bnaras/homomorphepy"
 # 3.13 either, despite the wheel's `py3-none-any` tag and its
 # `Requires-Python: >=3.12` claiming otherwise.
 openfhe = [
-    "openfhe==1.5.1.0.24.4; sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version >= '3.12' and python_full_version < '3.13'",
+    "openfhe==1.6.1.0.24.4; sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version >= '3.12' and python_full_version < '3.13'",
 ]
 
 stats = [

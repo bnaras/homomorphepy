@@ -128,7 +128,9 @@ done
 # reference venv when R moved 4.5 -> 4.6 and the old path vanished.
 # Copying it in and rewriting the references to @loader_path makes the
 # wheel independent of the R installation.
-LIBOMP_SRC="$(otool -L "$STAGE/openfhe/lib/libOPENFHEcore.1.5.1.dylib" \
+CORE_LIB="$(cd "$STAGE/openfhe/lib" && ls libOPENFHEcore.*.*.*.dylib 2>/dev/null | head -1 || true)"
+[[ -n "$CORE_LIB" ]] || { echo "ERROR: no libOPENFHEcore.<version>.dylib in $OPENFHE_PREFIX/lib" >&2; exit 1; }
+LIBOMP_SRC="$(otool -L "$STAGE/openfhe/lib/$CORE_LIB" \
               | awk '/libomp\.dylib/ {print $1}' | head -1)"
 if [[ -n "$LIBOMP_SRC" && -f "$LIBOMP_SRC" ]]; then
     cp "$LIBOMP_SRC" "$STAGE/openfhe/lib/libomp.dylib"
